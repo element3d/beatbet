@@ -45,7 +45,8 @@ CREATE TABLE IF NOT EXISTS odds (
 
 -- 1xBet 1X2 odds read from Soccerway (the data files' source); match_url is NULL when the match was not
 -- found there, w1/x/w2 are NULL when 1xBet had no odds. swapped: Soccerway lists the teams the other way
--- round (w1/w2 are stored already exchanged back)
+-- round (w1/w2 and dc_1x/dc_x2 are stored already exchanged back). dc_*: 1xBet's double chance odds,
+-- NULL when it had none. markets: soccerway.MARKETS_VERSION of the read (0 = before double chance)
 CREATE TABLE IF NOT EXISTS soccerway_odds (
     fixture_id INTEGER PRIMARY KEY,
     match_url  TEXT,
@@ -53,6 +54,10 @@ CREATE TABLE IF NOT EXISTS soccerway_odds (
     w1         REAL,
     x          REAL,
     w2         REAL,
+    dc_1x      REAL,
+    dc_12      REAL,
+    dc_x2      REAL,
+    markets    INTEGER NOT NULL DEFAULT 0,
     fetched_at INTEGER NOT NULL
 );
 
@@ -76,8 +81,16 @@ def connect():
     conn.execute("PRAGMA journal_mode=WAL")
     conn.executescript(SCHEMA)
     # Added after the table was first made
-    if "swapped" not in {r[1] for r in conn.execute("PRAGMA table_info(soccerway_odds)")}:
-        conn.execute("ALTER TABLE soccerway_odds ADD COLUMN swapped INTEGER NOT NULL DEFAULT 0")
+    columns = {r[1] for r in conn.execute("PRAGMA table_info(soccerway_odds)")}
+    for column, definition in (
+        ("swapped", "INTEGER NOT NULL DEFAULT 0"),
+        ("dc_1x", "REAL"),
+        ("dc_12", "REAL"),
+        ("dc_x2", "REAL"),
+        ("markets", "INTEGER NOT NULL DEFAULT 0"),
+    ):
+        if column not in columns:
+            conn.execute(f"ALTER TABLE soccerway_odds ADD COLUMN {column} {definition}")
     return conn
 
 

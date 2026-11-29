@@ -2,11 +2,13 @@
 
     .venv\\Scripts\\python -m uvicorn main:app --reload --port 8000
 """
+import os
+import re
 import threading
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Literal
+from typing import Literal, Optional
 
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import FileResponse
@@ -14,11 +16,13 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 import paths  # noqa: F401  (puts the repo root on sys.path)
+import eltorneo
 from db import SINGLE_LAST_MATCHES, connect
-from leagues import league_season
+from leagues import league_name, league_season
 from predictions import favourite_is_home, is_safe, make_prediction
 from round_stats import (
-    MIN_SIDE_BY_MATCHES, is_positive, load_rounds, matches_per_round, positive_rounds_percentage,
+    DATA_DIR, MIN_SIDE_BY_MATCHES, is_positive, list_league_ids, load_rounds, matches_per_round,
+    positive_rounds_percentage,
 )
 from odds import fetch_odds_if_stale, odds_dict, odds_lock
 from soccerway import BOOKMAKER_LABEL, fetch_soccerway_odds
@@ -29,10 +33,13 @@ LIVE_STATUSES = {"1H", "HT", "2H", "ET", "BT", "P", "LIVE"}
 FINISHED_STATUSES = {"FT", "AET", "PEN"}
 # A day refresh may span at most this many UTC dates (one API request each)
 MAX_REFRESH_DATES = 3
-# Probability = (coef * pattern fit % + bookmaker %) / 2, with coef by the pattern compared with the default
+# Probability = (coef * pattern fit % + bookmaker %) / 2, with coef by the pattern compared with the
+# default. A pattern stricter than the default gives no prediction.
 PATTERN_COEFS = {"default": 1.0, "weaker": 0.8}
 # Predictions with a lower probability (%) are shown greyed out and left out of the day summary
-MIN_PROBABILITY = 55
+MIN_PROBABILITY = 45
+# Predictions whose pick the bookmaker gives at most this chance (%) are treated the same way
+MAX_LOW_BOOKMAKER_PCT = 30
 # The Refresh button reads Soccerway's odds again only for matches kicking off within this (or started);
 # later ones keep the usual 30-minute refresh
 FORCE_ODDS_BEFORE_KICKOFF_SECONDS = 2 * 60 * 60
@@ -56,10 +63,11 @@ def _league_stats(league_id):
     min_side = MIN_SIDE_BY_MATCHES.get(matches)
     # Like positive_rounds_count: every round but an unfinished latest one
     latest = max(rounds)
-    finished = [split for number, split in rounds.items() if number != latest or sum(split) == matches]
-    patterns = _patterns(finished, matches, min_side) if min_side else []
+    finished = {number: split for number, split in rounds.items() if number != latest or sum(split) == matches}
+    patterns = _patterns(list(finished.values()), matches, min_side) if min_side else []
     return {
         "rounds": rounds,
+        "finished": finished,
         "matches": matches,
         "min_side": min_side,
         "positive_pct": positive_rounds_percentage(league_id) if min_side else None,
@@ -191,7 +199,8 @@ def _prediction_input(row, stats, status, fav_home):
 
     Live: the round's data has every match but this one. Reconstructed: the round is complete in the
     data and this match has finished with a known favourite, so its result is taken back out of the
-    final split; its patterns then count only earlier rounds, as known before the match.
+    final split; its patterns then count every finished round of the data file but its own (later ones
+    too, so a postponed match still gets the league's full record).
     """
     if not status or status["state"] == "no_data":
         return None
@@ -207,8 +216,8 @@ def _prediction_input(row, stats, status, fav_home):
     before = (wins - 1, not_wins) if fav_won else (wins, not_wins - 1)
     if min(before) < 0:
         return None  # the data disagrees with the result (e.g. a different favourite)
-    earlier = [s for number, s in stats["rounds"].items() if number < row["round"]]
-    return before, _patterns(earlier, stats["matches"], stats["min_side"]), True
+    others = [s for number, s in stats["finished"].items() if number != row["round"]]
+    return before, _patterns(others, stats["matches"], stats["min_side"]), True
 
 
 def _pick(pick_fav_wins, fav_home, home, away):
@@ -219,26 +228,20 @@ def _pick(pick_fav_wins, fav_home, home, away):
     return ("X2" if fav_home else "1X"), f"{dog} doesn't lose"
 
 
-def _predicted_pattern(split, patterns, default_side):
-    """The pattern decided from split, or None when there is none or it is stricter than the
-    league's default (risky patterns get no prediction)."""
-    pattern = _decider(split, patterns)
-    if not pattern or _strength(pattern["min_side"], default_side) == "stronger":
-        return None
-    return pattern
+def _plan(split, patterns, default_side):
+    """(pattern, strength, pick_fav_wins, pattern %) of the prediction decided from split, or None.
 
-
-def _risky(split, patterns, default_side):
-    """Marker for a last match whose decided pattern is stricter than the league's default:
-    shown as risky, without a prediction. None otherwise."""
+    Default and weaker patterns pick the side that makes the round fit them; a stricter pattern
+    gives no prediction.
+    """
     pattern = _decider(split, patterns)
-    if not pattern or _strength(pattern["min_side"], default_side) != "stronger":
+    if not pattern:
         return None
-    return {
-        "risky": True,
-        "pending_rebuild": False,
-        "pattern": {k: pattern[k] for k in ("min_side", "text", "pct", "positive", "total")},
-    }
+    strength = _strength(pattern["min_side"], default_side)
+    wins, not_wins = split
+    if strength == "stronger":
+        return None
+    return pattern, strength, wins < not_wins, pattern["pct"]
 
 
 def _manual_options(row, stats, status):
@@ -247,9 +250,9 @@ def _manual_options(row, stats, status):
     options = {}
     for side, fav_home in (("home", True), ("away", False)):
         given = _prediction_input(row, stats, status, fav_home)
-        if given and _predicted_pattern(given[0], given[1], stats["min_side"]):
-            wins, not_wins = given[0]
-            code, label = _pick(wins < not_wins, fav_home, row["home_name"], row["away_name"])
+        plan = given and _plan(given[0], given[1], stats["min_side"])
+        if plan:
+            code, label = _pick(plan[2], fav_home, row["home_name"], row["away_name"])
             options[side] = {"code": code, "label": label}
     return options
 
@@ -269,6 +272,10 @@ def _choose_odds(odds_row, soccerway_row):
         "favourite_conflict": bool(api and soccerway and favourite_is_home(api) != favourite_is_home(soccerway)),
     }
     if soccerway:
+        # 1xBet's own double chance odds, which price a "doesn't lose" pick
+        soccerway["double_chance"] = {
+            "1X": soccerway_row["dc_1x"], "12": soccerway_row["dc_12"], "X2": soccerway_row["dc_x2"],
+        }
         return soccerway, "soccerway", BOOKMAKER_LABEL, soccerway_row["fetched_at"], check
     if api:
         return api, "api", odds_row["bookmaker"], odds_row["fetched_at"], check
@@ -292,28 +299,23 @@ def build_prediction(row, stats, status, odds_row, manual_row=None, soccerway_ro
             # The pick for each possible favourite; none at all means no prediction either way
             options = _manual_options(row, stats, status)
             if options:
-                return {"risky": False, "pending_rebuild": True, "needs_manual": True, "has_odds": False, "options": options}
-            # Risky whichever team was the favourite
-            for fav in (True, False):
-                guess = _prediction_input(row, stats, status, fav)
-                marker = guess and _risky(guess[0], guess[1], stats["min_side"])
-                if marker:
-                    return marker
+                return {"pending_rebuild": True, "needs_manual": True, "has_odds": False, "options": options}
         return None
     split, patterns, reconstructed = given
-    pattern = _predicted_pattern(split, patterns, stats["min_side"])
-    if not pattern:
-        return _risky(split, patterns, stats["min_side"])
+    plan = _plan(split, patterns, stats["min_side"])
+    if not plan:
+        return None
+    pattern, strength, pick_fav_wins, pattern_pct = plan
     wins, not_wins = split
-    pick_fav_wins = wins < not_wins
-    strength = _strength(pattern["min_side"], stats["min_side"])
     coef = PATTERN_COEFS[strength]
     fav_won = _fav_won(row, fav_home)
     base = {
-        "risky": False,
         "pending_rebuild": False,
         "pattern": {k: pattern[k] for k in ("min_side", "text", "pct", "positive", "total")},
         "strength": strength,
+        "pattern_pct": pattern_pct,
+        # The league's default pattern fit % (the patterns used here)
+        "default_pattern_pct": next((p["pct"] for p in patterns if p["default"]), None),
         "pick_fav_wins": pick_fav_wins,
         "before": {"wins": wins, "not_wins": not_wins},
         "reconstructed": reconstructed,
@@ -336,7 +338,7 @@ def build_prediction(row, stats, status, odds_row, manual_row=None, soccerway_ro
             "odds": manual_row["pick_odds"],
             "bookmaker_probability": bookmaker_probability,
             "pattern_coef": coef,
-            "probability": (coef * pattern["pct"] + bookmaker_probability) / 2,
+            "probability": (coef * pattern_pct + bookmaker_probability) / 2,
             "bookmaker": None,
             "market": None,
             "favourite": "home" if fav_home else "away",
@@ -345,7 +347,10 @@ def build_prediction(row, stats, status, odds_row, manual_row=None, soccerway_ro
     if not odds:
         return {**base, "has_odds": False, "needs_manual": True, "options": _manual_options(row, stats, status)}
 
-    p = make_prediction(split, stats["matches"], odds, pattern["pct"], row["home_name"], row["away_name"], pattern["min_side"])
+    p = make_prediction(
+        split, stats["matches"], odds, pattern_pct, row["home_name"], row["away_name"], pattern["min_side"],
+        pick_fav_wins=pick_fav_wins,
+    )
     # Mean of the bookmaker's chance and the pattern's fit %, the latter weighted by the pattern's strength
     bookmaker_probability = p["implied"] * 100
     return {
@@ -355,10 +360,11 @@ def build_prediction(row, stats, status, odds_row, manual_row=None, soccerway_ro
         "odds_source": source,
         "code": p["code"],
         "label": p["label"],
-        "odds": round(p["odds"], 2),
+        # A "doesn't lose" pick at the bookmaker's double chance odds when known, else at fair ones from the 1X2
+        "odds": round((odds.get("double_chance") or {}).get(p["code"]) or p["odds"], 2),
         "bookmaker_probability": bookmaker_probability,
         "pattern_coef": coef,
-        "probability": (coef * pattern["pct"] + bookmaker_probability) / 2,
+        "probability": (coef * pattern_pct + bookmaker_probability) / 2,
         "bookmaker": bookmaker,
         "market": odds,
         "favourite": "home" if fav_home else "away",
@@ -366,11 +372,14 @@ def build_prediction(row, stats, status, odds_row, manual_row=None, soccerway_ro
     }
 
 
-def _match_items(start, end):
-    """Single last matches kicking off in [start, end] with round status and prediction."""
+def _match_items(start, end, league_id=None):
+    """Single last matches kicking off in [start, end] with round status and prediction, of one league
+    when league_id is given."""
     conn = connect()
     try:
         rows = conn.execute(SINGLE_LAST_MATCHES, {"start": start, "end": end}).fetchall()
+        if league_id is not None:
+            rows = [row for row in rows if row["league_id"] == league_id]
         ids = [row["fixture_id"] for row in rows]
         marks = ",".join("?" * len(ids))
         odds_rows = {r["fixture_id"]: r for r in conn.execute(f"SELECT * FROM odds WHERE fixture_id IN ({marks})", ids)}
@@ -438,22 +447,64 @@ def delete_manual_odds(fixture_id: int):
     return {"deleted": bool(deleted)}
 
 
+class PublishPrediction(BaseModel):
+    bet: Literal["w1", "w2", "x1", "x2"]
+    odd: float
+    amount: int = Field(gt=0)
+    status: Literal["pending", "won", "lost"]
+
+
+class PublishMatch(BaseModel):
+    matchId: int  # API-Football fixture id
+    country: str
+    round: int
+    date: float  # kick-off, Unix time in ms
+    leagueId: int
+    leagueName: str
+    team1Id: int
+    team1Name: str
+    team2Id: int
+    team2Name: str
+    team1Score: int  # -1 until the match is finished
+    team2Score: int
+    prediction: PublishPrediction
+
+
+@app.post("/api/publish")
+def publish_match(body: PublishMatch):
+    """Send a match to the el Torneo server, with the teams' short names added."""
+    payload = body.model_dump()
+    payload["team1ShortName"] = eltorneo.short_name(body.team1Name)
+    payload["team2ShortName"] = eltorneo.short_name(body.team2Name)
+    try:
+        status, response = eltorneo.publish(payload)
+    except OSError as error:
+        raise HTTPException(502, f"el Torneo server unreachable: {error}")
+    return {"status": status, "response": response, "sent": payload}
+
+
 def _shown_prediction(prediction):
-    """The prediction as the dashboard gets it: marked low_probability below MIN_PROBABILITY
-    (shown greyed out, not counted in the day summary)."""
+    """The prediction as the dashboard gets it: marked low_probability below MIN_PROBABILITY or with
+    a bookmaker's chance of at most MAX_LOW_BOOKMAKER_PCT (low_bookmaker), shown greyed out and not
+    counted in the day summary."""
     if prediction and prediction.get("probability") is not None:
-        return {**prediction, "low_probability": prediction["probability"] < MIN_PROBABILITY}
+        low_bookmaker = (prediction.get("bookmaker_probability") or 0) <= MAX_LOW_BOOKMAKER_PCT
+        return {
+            **prediction,
+            "low_bookmaker": low_bookmaker,
+            "low_probability": prediction["probability"] < MIN_PROBABILITY or low_bookmaker,
+        }
     return prediction
 
 
 def _is_shown(row, prediction):
-    """Whether the dashboard lists the match: finished ones only with a non-risky prediction of at
-    least MIN_PROBABILITY."""
+    """Whether the dashboard lists the match: started ones only with a prediction, finished ones
+    only with one that is not low_probability."""
     prediction = _shown_prediction(prediction)
-    return not (
-        _phase(row["status"]) == "finished"
-        and (not prediction or prediction.get("risky") or prediction.get("low_probability"))
-    )
+    phase = _phase(row["status"])
+    if phase in ("live", "finished") and not prediction:
+        return False
+    return not (phase == "finished" and prediction.get("low_probability"))
 
 
 @app.post("/api/odds")
@@ -476,7 +527,7 @@ def fetch_odds(start: int = Query(...), end: int = Query(...), force: bool = Fal
             for row, status, prediction in _match_items(start, end):
                 played = _phase(row["status"]) == "finished"
                 complete = status is not None and status["state"] != "no_data" and status["remaining"] == 0
-                wanted = not (prediction and prediction.get("risky")) and (prediction or (played and complete))
+                wanted = bool(prediction or (played and complete))
                 forced = force and _is_shown(row, prediction) and row["kickoff"] <= now + FORCE_ODDS_BEFORE_KICKOFF_SECONDS
                 if wanted:
                     try:
@@ -492,12 +543,14 @@ def fetch_odds(start: int = Query(...), end: int = Query(...), force: bool = Fal
 
 
 @app.get("/api/last-matches")
-def last_matches(start: int = Query(..., description="unix timestamp"), end: int = Query(...)):
-    """Single last matches of rounds kicking off in [start, end]."""
+def last_matches(
+    start: int = Query(..., description="unix timestamp"), end: int = Query(...), league_id: Optional[int] = None
+):
+    """Single last matches of rounds kicking off in [start, end], of one league when league_id is given."""
     if end < start:
         raise HTTPException(400, "end must not be before start")
     result = []
-    for row, status, prediction in _match_items(start, end):
+    for row, status, prediction in _match_items(start, end, league_id):
         prediction = _shown_prediction(prediction)
         league_id = row["league_id"]
         result.append({
@@ -520,6 +573,148 @@ def last_matches(start: int = Query(..., description="unix timestamp"), end: int
             "prediction": prediction,
         })
     return result
+
+
+@app.get("/api/history")
+def history(start: int = Query(..., description="unix timestamp"), end: int = Query(...)):
+    """Finished last matches in [start, end] with a settled prediction (odds and a result), for the
+    history page to filter by pattern and probability. Low-probability ones are included too."""
+    if end < start:
+        raise HTTPException(400, "end must not be before start")
+    result = []
+    for row, _status, prediction in _match_items(start, end):
+        if _phase(row["status"]) != "finished":
+            continue
+        if not prediction or prediction.get("pending_rebuild"):
+            continue
+        if not prediction.get("has_odds") or prediction.get("result") is None:
+            continue
+        result.append({
+            "fixture_id": row["fixture_id"],
+            "kickoff": row["kickoff"],
+            "round": row["round"],
+            "league": {"id": row["league_id"], "name": row["league_name"], "country": row["country"], "flag": row["flag"]},
+            "home": {"name": row["home_name"], "goals": row["home_goals"]},
+            "away": {"name": row["away_name"], "goals": row["away_goals"]},
+            "strength": prediction["strength"],
+            "pattern": prediction["pattern"]["text"],
+            "code": prediction["code"],
+            "label": prediction["label"],
+            "odds": prediction["odds"],
+            "probability": prediction["probability"],
+            "bookmaker_probability": prediction["bookmaker_probability"],
+            "default_pattern_pct": prediction["default_pattern_pct"],
+            "odds_source": prediction["odds_source"],
+            "result": prediction["result"],
+        })
+    return result
+
+
+@app.get("/api/leagues")
+def leagues():
+    """Every synced league, for the leagues page to pick one."""
+    conn = connect()
+    try:
+        rows = conn.execute("SELECT league_id, name, country, logo, flag FROM leagues ORDER BY country, name").fetchall()
+    finally:
+        conn.close()
+    return [
+        {"id": r["league_id"], "name": r["name"], "country": r["country"], "logo": r["logo"], "flag": r["flag"]}
+        for r in rows
+    ]
+
+
+@app.get("/api/league-totals")
+def league_totals():
+    """Every league with a data file: the sums of its rounds' favourite wins and not wins, over all
+    rounds and over only the completed ones (a round is complete when it has the full match count)."""
+
+    def totals(splits):
+        return {
+            "rounds": len(splits),
+            "wins": sum(wins for wins, _ in splits),
+            "losses": sum(not_wins for _, not_wins in splits),
+        }
+
+    result = []
+    for league_id in list_league_ids():
+        rounds = load_rounds(league_id)
+        splits = list(rounds.values())
+        matches = matches_per_round(rounds) if rounds else 0
+        result.append({
+            "id": league_id,
+            "name": league_name(league_id),
+            "all": totals(splits),
+            "complete": totals([split for split in splits if sum(split) == matches]),
+        })
+    return result
+
+
+_ROUND_LINE = re.compile(r"r(\d+)")
+_SPLIT_LINE = re.compile(r"(\d+)\s+(\d+)")
+data_file_lock = threading.Lock()
+
+
+def _data_file_path(league_id):
+    path = Path(DATA_DIR) / f"{league_id}.txt"
+    if not path.is_file():
+        raise HTTPException(404, f"No data file for league {league_id}")
+    return path
+
+
+def _validate_data_file(content):
+    """Check the rounds format: blank lines, "r<number>" headers, each followed by one "<wins> <not wins>"."""
+    seen = set()
+    current = None
+    has_split = True
+    for number, raw in enumerate(content.split("\n"), start=1):
+        line = raw.strip()
+        if not line:
+            continue
+        if m := _ROUND_LINE.fullmatch(line):
+            if not has_split:
+                raise HTTPException(400, f"Line {number}: round r{current} has no split line")
+            current = int(m.group(1))
+            if current in seen:
+                raise HTTPException(400, f"Line {number}: round r{current} appears twice")
+            seen.add(current)
+            has_split = False
+        elif _SPLIT_LINE.fullmatch(line):
+            if current is None:
+                raise HTTPException(400, f"Line {number}: split before any round header")
+            if has_split:
+                raise HTTPException(400, f"Line {number}: round r{current} has more than one split line")
+            has_split = True
+        else:
+            raise HTTPException(400, f'Line {number}: expected "r<round>" or "<wins> <not wins>", got "{line}"')
+    if not has_split:
+        raise HTTPException(400, f"Round r{current} has no split line")
+    return len(seen)
+
+
+class DataFile(BaseModel):
+    content: str
+
+
+@app.get("/api/data-files/{league_id}")
+def read_data_file(league_id: int):
+    path = _data_file_path(league_id)
+    content = path.read_text(encoding="utf-8").replace("\r\n", "\n")
+    return {"id": league_id, "name": league_name(league_id), "content": content}
+
+
+@app.put("/api/data-files/{league_id}")
+def save_data_file(league_id: int, body: DataFile):
+    """Replace a league's data file, keeping its line endings."""
+    path = _data_file_path(league_id)
+    content = body.content.replace("\r\n", "\n")
+    rounds = _validate_data_file(content)
+    with data_file_lock:
+        newline = "\r\n" if b"\r\n" in path.read_bytes() else "\n"
+        tmp = path.with_suffix(".txt.tmp")
+        tmp.write_bytes(content.replace("\n", newline).encode("utf-8"))
+        os.replace(tmp, path)
+    return {"id": league_id, "name": league_name(league_id), "content": content, "rounds": rounds}
 
 
 @app.get("/api/meta")

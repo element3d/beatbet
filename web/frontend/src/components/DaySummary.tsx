@@ -36,10 +36,11 @@ export default function DaySummary({ matches }: { matches: LastMatch[] }) {
   const bets: Bet[] = [];
   for (const match of matches) {
     const p = match.prediction;
-    if (!p || p.risky || p.pending_rebuild || p.low_probability) continue;
+    if (!p || p.pending_rebuild || p.low_probability) continue;
     const rule = STAKES.find((s) => s.strength === p.strength);
     if (!rule) continue;
-    const settled = p.result && p.odds;
+    // Only a finished match settles a bet: upcoming and live ones stay open whatever they carry
+    const settled = match.phase === "finished" && !!p.result && !!p.odds;
     const stake = stakeOf(rule, p);
     bets.push({
       match,
@@ -52,8 +53,8 @@ export default function DaySummary({ matches }: { matches: LastMatch[] }) {
   const groups = STAKES.map((rule) => {
     const own = bets.filter((b) => b.prediction.strength === rule.strength);
     const settled = own.filter((b) => b.profit !== null);
-    const won = own.filter((b) => b.prediction.result === "won").length;
-    const lost = own.filter((b) => b.prediction.result === "lost").length;
+    const won = settled.filter((b) => b.prediction.result === "won").length;
+    const lost = settled.filter((b) => b.prediction.result === "lost").length;
     const staked = settled.reduce((sum, b) => sum + b.stake, 0);
     const profit = settled.reduce((sum, b) => sum + (b.profit ?? 0), 0);
     return { ...rule, total: own.length, won, lost, open: own.length - settled.length, staked, profit };

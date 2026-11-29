@@ -13,10 +13,11 @@ from datetime import datetime, timedelta, timezone
 import paths  # noqa: F401  (puts the repo root on sys.path)
 from db import UPSERT_FIXTURE, UPSERT_LEAGUE, connect
 from football_api import get_fixture_items_on_date, get_season_fixture_items, tracked_round_number
-from leagues import league_name, league_season
+from leagues import league_name, league_season, soccerway_league
 from odds import fetch_odds_if_stale, odds_lock, single_last_matches
 from retry import with_retry
 from round_stats import list_league_ids
+from soccerway import find_event, league_events
 
 # Fixtures kicking off before this are not stored
 KEEP_FROM = int(datetime(2026, 10, 1, tzinfo=timezone.utc).timestamp())
@@ -24,6 +25,10 @@ KEEP_FROM = int(datetime(2026, 10, 1, tzinfo=timezone.utc).timestamp())
 # to this many days ahead; fixtures stored outside the window are kept as they are
 SYNC_DAYS_BACK = 2
 SYNC_DAYS_AHEAD = 10
+# API-Football can keep a rescheduled match postponed (or not started) at its old kick-off for days,
+# while Soccerway already lists its new date: these statuses take Soccerway's kick-off, NS ones only
+# once their kick-off has passed
+RESCHEDULABLE_STATUSES = ("PST", "TBD")
 
 
 def sync_window():
@@ -100,7 +105,49 @@ def sync_league(conn, league_id):
             f"AND fixture_id NOT IN ({','.join('?' * len(ids))})",
             [league_id, season, window_start, window_end, *ids],
         )
+    apply_soccerway_reschedules(conn, [league_id])
     return len(rows)
+
+
+def apply_soccerway_reschedules(conn, league_ids, log=None):
+    """Give the leagues' postponed fixtures, and not started ones past their kick-off, the kick-off
+    Soccerway lists for them; returns how many moved.
+
+    Otherwise a postponed match moved next to a round's last match leaves that match looking like the
+    single last one. Only a move to a future kick-off is taken, and the fixture is then marked not
+    started; one Soccerway does not list (postponed with no new date) keeps its kick-off and status.
+    """
+    moved = 0
+    now = int(time.time())
+    for league_id in league_ids:
+        path = soccerway_league(league_id)
+        if not path:
+            continue
+        marks = ",".join("?" * len(RESCHEDULABLE_STATUSES))
+        rows = conn.execute(
+            f"SELECT fixture_id, kickoff, home_name, away_name FROM fixtures "
+            f"WHERE league_id = ? AND season = ? AND (status IN ({marks}) OR (status = 'NS' AND kickoff < ?))",
+            [league_id, league_season(league_id), *RESCHEDULABLE_STATUSES, now],
+        ).fetchall()
+        if not rows:
+            continue
+        try:
+            events = league_events(path)
+        except Exception as error:
+            if log:
+                log(f"{league_name(league_id)} ({league_id}): Soccerway schedule: {error}")
+            continue
+        with conn:
+            for row in rows:
+                event, _ = find_event(events, row["kickoff"], row["home_name"], row["away_name"])
+                if not event or not event["kickoff"] or event["kickoff"] == row["kickoff"] or event["kickoff"] <= now:
+                    continue
+                conn.execute(
+                    "UPDATE fixtures SET kickoff = ?, status = 'NS' WHERE fixture_id = ?",
+                    (event["kickoff"], row["fixture_id"]),
+                )
+                moved += 1
+    return moved
 
 
 def refresh_date(conn, date):
@@ -120,6 +167,7 @@ def refresh_date(conn, date):
         known = {r[0] for r in conn.execute("SELECT league_id FROM leagues")}
         rows = [row for row in rows if row["league_id"] in known]
         conn.executemany(UPSERT_FIXTURE, rows)
+    apply_soccerway_reschedules(conn, sorted({row["league_id"] for row in rows}))
     return len(rows)
 
 

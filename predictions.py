@@ -21,20 +21,22 @@ def is_safe(odds):
     return favourite_odds(odds) <= SAFE_FAVOURITE_ODDS
 
 
-def make_prediction(split, matches, odds, pattern_percentage, home, away, min_side=None):
+def make_prediction(split, matches, odds, pattern_percentage, home, away, min_side=None, pick_fav_wins=None):
     """Prediction for a round's last match, or None if the round already fits the pattern.
 
     split is (fav wins, fav not wins) of the round's other matches. The pick is the side
     the round is short of: "fav wins" when fav wins are short, otherwise "fav does not win".
     Besides the pick, the result holds every number the confidence is calculated from.
     min_side picks another pattern than the league's default; pattern_percentage must be that pattern's.
+    pick_fav_wins overrides the pick.
     """
     if min_side is None:
         min_side = MIN_SIDE_BY_MATCHES[matches]
     if is_positive(split, matches, min_side):
         return None
     wins, not_wins = split
-    pick_fav_wins = wins < not_wins
+    if pick_fav_wins is None:
+        pick_fav_wins = wins < not_wins
     missing = min_side - min(wins, not_wins)
 
     # Bookmaker implied probabilities, then without the margin

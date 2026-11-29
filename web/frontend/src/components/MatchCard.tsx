@@ -1,7 +1,8 @@
 import { format } from "date-fns";
 import { useState } from "react";
-import { deleteManualOdds, saveManualOdds } from "../api";
+import { deleteManualOdds, publishMatch, saveManualOdds } from "../api";
 import type { LastMatch, Pattern, PickOptions, Prediction, RoundStatus, Team } from "../types";
+import SavedFilters from "./SavedFilters";
 
 const STATUS_LABELS: Record<string, string> = {
   PST: "Postponed", CANC: "Cancelled", ABD: "Abandoned", SUSP: "Suspended",
@@ -215,7 +216,7 @@ function RoundPanel({ match }: { match: LastMatch }) {
   );
 }
 
-/** Prediction colours by the pattern used: default green, weaker yellow. Stricter (risky) patterns get no prediction. */
+/** Prediction colours by the pattern used: default green, weaker yellow. */
 const STRENGTH_STYLES = {
   default: {
     panel: "border-emerald-500/30 from-emerald-500/10",
@@ -318,23 +319,6 @@ function ManualOddsForm({ match, options, onChanged }: { match: LastMatch; optio
 }
 
 function PredictionPanel({ prediction, match, onChanged }: { prediction: Prediction; match: LastMatch; onChanged: () => void }) {
-  if (prediction.risky) {
-    const pattern = prediction.pattern;
-    return (
-      <div
-        className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-xl border border-rose-500/30 bg-rose-500/[0.06] px-3 py-2"
-        title="This match decides a pattern stricter than the league's default, so no prediction is made"
-      >
-        <span className="rounded-full bg-rose-500/15 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-rose-300 ring-1 ring-rose-500/30">
-          Risky
-        </span>
-        <span className="text-[11px] text-zinc-400 tabular">
-          Pattern <span className="font-mono font-semibold text-rose-200">{pattern.text}</span> · fits{" "}
-          {pattern.pct.toFixed(0)}% ({pattern.positive}/{pattern.total}) · no prediction
-        </span>
-      </div>
-    );
-  }
   if (prediction.pending_rebuild) {
     return (
       <div className="rounded-xl border border-dashed border-white/15 bg-white/[0.02] p-3">
@@ -369,10 +353,14 @@ function PredictionPanel({ prediction, match, onChanged }: { prediction: Predict
         <div className="flex items-center gap-1.5">
           {p.low_probability && (
             <span
-              title="Probability below 55%: shown for information, not counted in the day summary"
+              title={
+                p.low_bookmaker
+                  ? "Bookmaker's chance 30% or less: shown for information, not counted in the day summary"
+                  : "Probability below 45%: shown for information, not counted in the day summary"
+              }
               className="rounded-full bg-zinc-500/20 px-2 py-0.5 text-[10px] font-semibold text-zinc-300 ring-1 ring-zinc-400/30"
             >
-              Below 55%
+              {p.low_bookmaker ? "Bookmaker ≤ 30%" : "Below 45%"}
             </span>
           )}
           <span title={style.hint} className={["rounded-full px-2 py-0.5 text-[10px] font-semibold ring-1", style.tag].join(" ")}>
@@ -461,9 +449,20 @@ function PredictionPanel({ prediction, match, onChanged }: { prediction: Predict
             <span className="font-semibold text-white tabular">{p.probability?.toFixed(1)}%</span>
           </div>
           <div className="mt-1 text-[10px] text-zinc-500 tabular">
-            ({p.pattern_coef === 1 ? "" : `${p.pattern_coef} × `}pattern {p.pattern.pct.toFixed(1)}% +{" "}
+            ({p.pattern_coef === 1 ? "" : `${p.pattern_coef} × `}pattern{" "}
+            {p.pattern_pct.toFixed(1)}% +{" "}
             {p.odds_source === "manual" ? "1/odds" : "bookmaker"} {p.bookmaker_probability?.toFixed(1)}%) / 2
           </div>
+          {p.probability != null && (
+            <SavedFilters
+              prediction={{
+                strength: p.strength,
+                default_pattern_pct: p.default_pattern_pct,
+                probability: p.probability,
+                odds: p.odds ?? 0,
+              }}
+            />
+          )}
         </>
       ) : (
         <div className="space-y-2">
@@ -490,7 +489,7 @@ function PredictionPanel({ prediction, match, onChanged }: { prediction: Predict
           Pattern <span className="font-mono font-semibold text-indigo-200">{p.pattern.text}</span>
           <span className="ml-1 tabular">
             · fits {p.pattern.pct.toFixed(0)}% ({p.pattern.positive}/{p.pattern.total}
-            {p.reconstructed ? " earlier rounds" : ""})
+            {p.reconstructed ? " other rounds" : ""})
           </span>
         </span>
         <span
@@ -508,6 +507,13 @@ function PredictionPanel({ prediction, match, onChanged }: { prediction: Predict
         {p.market && (
           <span className="font-mono tabular">
             {p.bookmaker}: {p.market.w1.toFixed(2)} / {p.market.x.toFixed(2)} / {p.market.w2.toFixed(2)}
+            {p.market.double_chance?.X2 != null && p.market.double_chance["1X"] != null && (
+              <>
+                {" · DC "}
+                {p.market.double_chance["1X"].toFixed(2)} / {p.market.double_chance["12"]?.toFixed(2) ?? "-"} /{" "}
+                {p.market.double_chance.X2.toFixed(2)}
+              </>
+            )}
           </span>
         )}
       </div>
@@ -515,18 +521,51 @@ function PredictionPanel({ prediction, match, onChanged }: { prediction: Predict
   );
 }
 
+/** Whether the round already fits the league's default pattern: no result left can change that. */
+const defaultPatternFits = (match: LastMatch) =>
+  match.round_status?.patterns.some((p) => p.default && p.round_fits === true) ?? false;
+
+/** Whether the card shows the "No prediction" badge: a match not started yet without a prediction, whose
+ * round's data has every match but this one (so a prediction was possible) or already fits the default pattern. */
+export const markedNoPrediction = (match: LastMatch) =>
+  !match.prediction &&
+  match.phase === "upcoming" &&
+  match.round_status != null &&
+  match.round_status.state !== "no_data" &&
+  (match.round_status.remaining === 1 || defaultPatternFits(match));
+
 export default function MatchCard({ match, onChanged }: { match: LastMatch; onChanged: () => void }) {
   const showScore = match.phase === "live" || match.phase === "finished";
   const isDecider = match.round_status?.state === "open";
   // Low-probability predictions stay greyed out: no green / red card for them
   const result =
-    match.prediction && !match.prediction.risky && !match.prediction.pending_rebuild && !match.prediction.low_probability
+    match.prediction && !match.prediction.pending_rebuild && !match.prediction.low_probability
       ? match.prediction.result
       : null;
+  const defaultFits = defaultPatternFits(match);
+  // Only a full prediction (pick and odds) can be published
+  const canPublish = !!match.prediction && !match.prediction.pending_rebuild && match.prediction.has_odds;
+  const [publishState, setPublishState] = useState<"idle" | "sending" | "done" | "failed">("idle");
+  const [publishInfo, setPublishInfo] = useState<string>("");
+  const [amount, setAmount] = useState<string>("");
+  const amountValue = /^\d+$/.test(amount) ? parseInt(amount, 10) : 0;
+  const publish = async () => {
+    if (amountValue <= 0) return;
+    setPublishState("sending");
+    try {
+      const r = await publishMatch(match, amountValue);
+      const ok = r.status >= 200 && r.status < 300;
+      setPublishState(ok ? "done" : "failed");
+      setPublishInfo(`HTTP ${r.status}: ${r.response}\n\nSent: ${JSON.stringify(r.sent, null, 2)}`);
+    } catch (e) {
+      setPublishState("failed");
+      setPublishInfo(e instanceof Error ? e.message : String(e));
+    }
+  };
   return (
     <article
       className={[
-        "group grid gap-4 rounded-2xl border bg-zinc-900/60 p-4 shadow-lg shadow-black/10 backdrop-blur transition",
+        "group relative grid gap-4 rounded-2xl border bg-zinc-900/60 p-4 shadow-lg shadow-black/10 backdrop-blur transition",
         "hover:bg-zinc-900/80 sm:grid-cols-[72px_1fr_300px] sm:items-center",
         result === "won"
           ? "border-2 border-emerald-500/70 bg-emerald-950/30"
@@ -539,6 +578,42 @@ export default function MatchCard({ match, onChanged }: { match: LastMatch; onCh
                 : "border-white/10 hover:border-white/20",
       ].join(" ")}
     >
+      {canPublish && (
+        <div className="absolute right-3 top-3 z-10 flex items-center gap-2">
+        <input
+          type="number"
+          min={1}
+          step={1}
+          inputMode="numeric"
+          placeholder="Amount"
+          value={amount}
+          onChange={(e) => setAmount(e.target.value)}
+          onKeyDown={(e) => e.key === "Enter" && publish()}
+          className="w-24 rounded-lg border border-white/10 bg-zinc-800 px-2 py-1.5 text-sm font-mono tabular text-white placeholder:text-zinc-500 focus:border-indigo-400 focus:outline-none [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
+        />
+        <button
+          onClick={publish}
+          disabled={publishState === "sending" || amountValue <= 0}
+          title={publishInfo || (amountValue > 0 ? "Publish this match and its prediction to the el Torneo app" : "Enter the amount first")}
+          className={[
+            "cursor-pointer rounded-lg px-4 py-1.5 text-sm font-semibold text-white shadow-lg transition active:scale-95 disabled:cursor-not-allowed disabled:opacity-60",
+            publishState === "done"
+              ? "bg-emerald-600 shadow-emerald-500/30 hover:bg-emerald-500"
+              : publishState === "failed"
+                ? "bg-rose-600 shadow-rose-500/30 hover:bg-rose-500"
+                : "bg-indigo-500 shadow-indigo-500/30 hover:bg-indigo-400",
+          ].join(" ")}
+        >
+          {publishState === "sending"
+            ? "Publishing…"
+            : publishState === "done"
+              ? "Published ✓"
+              : publishState === "failed"
+                ? "Failed ✗"
+                : "Publish"}
+        </button>
+        </div>
+      )}
       <TimeColumn match={match} />
 
       <div className="min-w-0 space-y-3">
@@ -554,7 +629,24 @@ export default function MatchCard({ match, onChanged }: { match: LastMatch; onCh
           <TeamRow team={match.home} opponent={match.away} showScore={showScore} />
           <TeamRow team={match.away} opponent={match.home} showScore={showScore} />
         </div>
-        {match.prediction && <PredictionPanel prediction={match.prediction} match={match} onChanged={onChanged} />}
+        {match.prediction ? (
+          <PredictionPanel prediction={match.prediction} match={match} onChanged={onChanged} />
+        ) : (
+          // When the round's data has every match but this one, so a prediction was possible, or when the
+          // round already fits the default pattern: no result left can change that
+          markedNoPrediction(match) && (
+            <span
+              title={
+                defaultFits
+                  ? "The round already fits the league's default pattern: the remaining matches cannot change that"
+                  : "The round's data has every other match, but it gives no prediction for this one"
+              }
+              className="inline-block rounded-full bg-rose-500/15 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-rose-300 ring-1 ring-rose-500/30"
+            >
+              No prediction
+            </span>
+          )
+        )}
       </div>
 
       <RoundPanel match={match} />
