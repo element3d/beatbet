@@ -41,6 +41,7 @@ val LEAGUE_NAMES = mapOf(
     186 to "Algeria Ligue 1",
     197 to "Greece Super League",
     200 to "Morocco Botola Pro",
+    201 to "Morocco Botola 2",
     203 to "Turkey Super Lig",
     204 to "Turkey 1. Lig",
     207 to "Switzerland Super League",

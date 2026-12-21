@@ -6,12 +6,13 @@ import {
   PATTERNS,
   describe,
   fits,
-  loadSaved,
   matching,
   profitOf,
+  savedDot,
   signed,
   type FilterFields,
   type SavedFilter,
+  useSavedFilters,
 } from "./History";
 
 // One history request per page load, shared by every match card
@@ -40,15 +41,19 @@ function useHistoryItems() {
   return items;
 }
 
-/** The history page's saved quick filters, split into those this prediction passes and those it doesn't. */
+/** The history page's saved quick filters of the prediction's pattern, split into those this prediction passes and those it doesn't. */
 export default function SavedFilters({ prediction }: { prediction: FilterFields }) {
-  const [saved] = useState<SavedFilter[]>(loadSaved);
+  const [allSaved] = useSavedFilters();
   const items = useHistoryItems();
+  // Only the filters that check this prediction's pattern
+  const saved = allSaved.filter((s) => s.filters.patterns[prediction.strength]);
 
   if (!saved.length) {
     return (
       <div className="mt-2.5 rounded-lg border border-white/5 bg-black/20 px-2.5 py-2 text-[11px] text-zinc-500">
-        No saved filters yet: save some on the history page.
+        {allSaved.length
+          ? "No saved filters for this pattern: save some on the history page."
+          : "No saved filters yet: save some on the history page."}
       </div>
     );
   }
@@ -103,7 +108,7 @@ function Chip({ saved, items }: { saved: SavedFilter; items: HistoryItem[] | nul
     >
       {list ? signed(profit) : "…"}
       {PATTERNS.filter((p) => saved.filters.patterns[p.strength]).map((p) => (
-        <span key={p.strength} className={`h-1.5 w-1.5 rounded-full ${p.dot}`} />
+        <span key={p.strength} className={`h-1.5 w-1.5 rounded-full ${savedDot(saved, p.strength)}`} />
       ))}
     </span>
   );

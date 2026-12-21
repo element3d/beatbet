@@ -5,26 +5,30 @@ import { fetchLastMatches, fetchMeta, fetchOdds, fetchSync, refreshRange, startS
 import Calendar from "./components/Calendar";
 import DaySummary from "./components/DaySummary";
 import History from "./components/History";
+import BadList, { GoodList } from "./components/BadList";
 import Leagues from "./components/Leagues";
 import Totals from "./components/Totals";
 import Files from "./components/Files";
+import PublishServer from "./components/PublishServer";
 import MatchCard, { markedNoPrediction } from "./components/MatchCard";
 import { calendarRange, dayKey } from "./dates";
 import type { LastMatch, Meta } from "./types";
 
 type Filter = "all" | "deciders" | "live";
-type Page = "dashboard" | "history" | "leagues" | "totals" | "files";
+type Page = "dashboard" | "history" | "good" | "bad" | "leagues" | "totals" | "files";
 
 const pageOfHash = (): Page => {
   const hash = window.location.hash;
   if (hash === "#/history") return "history";
+  if (hash === "#/bad") return "bad";
+  if (hash === "#/good") return "good";
   if (hash === "#/totals") return "totals";
   if (hash.startsWith("#/files")) return "files";
   if (hash.startsWith("#/leagues")) return "leagues";
   return "dashboard";
 };
 
-const HREFS: Record<Page, string> = { dashboard: "#/", history: "#/history", leagues: "#/leagues", totals: "#/totals", files: "#/files" };
+const HREFS: Record<Page, string> = { dashboard: "#/", history: "#/history", good: "#/good", bad: "#/bad", leagues: "#/leagues", totals: "#/totals", files: "#/files" };
 
 const POLL_MS = 60_000;
 const SHOW_NO_PREDICTION_KEY = "beatbet.showNoPrediction";
@@ -187,7 +191,7 @@ export default function App() {
             <p className="text-xs text-zinc-500">Single last matches of each round</p>
           </div>
           <nav className="ml-4 flex rounded-xl border border-white/10 bg-white/5 p-1 text-xs">
-            {(["dashboard", "history", "leagues", "totals", "files"] as const).map((p) => (
+            {(["dashboard", "history", "good", "bad", "leagues", "totals", "files"] as const).map((p) => (
               <a
                 key={p}
                 href={HREFS[p]}
@@ -220,6 +224,7 @@ export default function App() {
               <div>Not synced yet</div>
             )}
           </div>
+          <PublishServer />
           <button
             onClick={onSync}
             disabled={meta?.sync.running}
@@ -249,6 +254,10 @@ export default function App() {
 
       {page === "history" ? (
         <History />
+      ) : page === "bad" ? (
+        <BadList key="bad" />
+      ) : page === "good" ? (
+        <GoodList key="good" />
       ) : page === "leagues" ? (
         <Leagues />
       ) : page === "totals" ? (

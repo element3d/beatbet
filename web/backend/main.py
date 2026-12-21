@@ -2,6 +2,7 @@
 
     .venv\\Scripts\\python -m uvicorn main:app --reload --port 8000
 """
+import json
 import os
 import re
 import threading
@@ -16,6 +17,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 import paths  # noqa: F401  (puts the repo root on sys.path)
+import analyse
 import eltorneo
 from db import SINGLE_LAST_MATCHES, connect
 from leagues import league_name, league_season
@@ -26,11 +28,15 @@ from round_stats import (
 )
 from odds import fetch_odds_if_stale, odds_dict, odds_lock
 from soccerway import BOOKMAKER_LABEL, fetch_soccerway_odds
-from sync import SyncState, full_sync, refresh_date
+from sync import SOCCERWAY_ONLY_BEFORE, SyncState, full_sync, refresh_date
 
 # Interrupted and suspended matches are shown as "other": the API can leave them in that state for weeks
 LIVE_STATUSES = {"1H", "HT", "2H", "ET", "BT", "P", "LIVE"}
 FINISHED_STATUSES = {"FT", "AET", "PEN"}
+# Interrupted / suspended this recently after kick-off still counts as live: in Ukraine and elsewhere
+# play pauses (e.g. air-raid alerts) and resumes, while the API's feed can stay on INT meanwhile
+PAUSED_STATUSES = {"INT", "SUSP"}
+PAUSED_LIVE_SECONDS = 6 * 60 * 60
 # A day refresh may span at most this many UTC dates (one API request each)
 MAX_REFRESH_DATES = 3
 # Probability = (coef * pattern fit % + bookmaker %) / 2, with coef by the pattern compared with the
@@ -117,8 +123,11 @@ def round_status(stats, round_number):
     }
 
 
-def _phase(status):
+def _phase(status, kickoff=None):
+    """upcoming / live / finished / other; with kickoff, a recently interrupted match is live."""
     if status in LIVE_STATUSES:
+        return "live"
+    if status in PAUSED_STATUSES and kickoff is not None and time.time() - kickoff < PAUSED_LIVE_SECONDS:
         return "live"
     if status in FINISHED_STATUSES:
         return "finished"
@@ -283,6 +292,30 @@ def _choose_odds(odds_row, soccerway_row):
     return None, None, None, max(fetched) if fetched else None, check
 
 
+def _reverse(code, label_home, label_away, odds):
+    """The opposite pick of code ({"code", "label", "odds"}): it wins exactly when code loses.
+
+    W1 <-> X2 and W2 <-> 1X. A "doesn't lose" reverse is priced at 1xBet's double chance odds when
+    known, else at fair ones from the 1X2; odds is None without the bookmaker's 1X2 market.
+    """
+    code_rev, label = {
+        "W1": ("X2", f"{label_away} doesn't lose"),
+        "W2": ("1X", f"{label_home} doesn't lose"),
+        "X2": ("W1", f"{label_home} wins"),
+        "1X": ("W2", f"{label_away} wins"),
+    }[code]
+    price = None
+    if odds:
+        if code_rev == "W1":
+            price = odds["w1"]
+        elif code_rev == "W2":
+            price = odds["w2"]
+        else:
+            other = "w2" if code_rev == "X2" else "w1"
+            price = (odds.get("double_chance") or {}).get(code_rev) or 1 / (1 / odds["x"] + 1 / odds[other])
+    return {"code": code_rev, "label": label, "odds": None if price is None else round(price, 2)}
+
+
 def build_prediction(row, stats, status, odds_row, manual_row=None, soccerway_row=None):
     """Prediction for a decided last match, or None.
 
@@ -290,7 +323,13 @@ def build_prediction(row, stats, status, odds_row, manual_row=None, soccerway_ro
     API-Football's. Without any odds the prediction has only the pattern and pick side and asks for
     them ("needs_manual"); a complete round without a known favourite cannot even be rebuilt yet
     ("pending_rebuild").
+
+    Matches before SOCCERWAY_ONLY_BEFORE use Soccerway's odds only, and get no prediction without them.
     """
+    if row["kickoff"] < SOCCERWAY_ONLY_BEFORE:
+        if not odds_dict(soccerway_row):
+            return None
+        odds_row = manual_row = None
     odds, source, bookmaker, odds_fetched_at, check = _choose_odds(odds_row, soccerway_row)
     fav_home = _favourite_is_home(odds, manual_row)
     given = _prediction_input(row, stats, status, fav_home)
@@ -324,28 +363,38 @@ def build_prediction(row, stats, status, odds_row, manual_row=None, soccerway_ro
         "odds_check": check,
     }
 
+    # The pick for each possible favourite, so the card can always take corrected odds
+    options = _manual_options(row, stats, status)
     if manual_row:
+        # Odds corrected by hand, read from Soccerway's app: 1xBet's, so shown as Soccerway's
         code, label = _pick(pick_fav_wins, fav_home, row["home_name"], row["away_name"])
         # 1 / odds still holds the bookmaker's margin: without the 1X2 odds it cannot be removed
         bookmaker_probability = 100 / manual_row["pick_odds"]
+        # The fetched 1X2 market still describes the match when it names the same favourite
+        same_fav = bool(odds) and favourite_is_home(odds) == fav_home
         return {
             **base,
             "has_odds": True,
             "needs_manual": False,
-            "odds_source": "manual",
+            "options": options,
+            "odds_source": "soccerway",
+            "corrected": True,
+            "odds_fetched_at": manual_row["saved_at"],
             "code": code,
             "label": label,
             "odds": manual_row["pick_odds"],
+            # The 1X2 odds of the bookmakers, when there are some, price the opposite pick
+            "reverse": _reverse(code, row["home_name"], row["away_name"], odds),
             "bookmaker_probability": bookmaker_probability,
             "pattern_coef": coef,
             "probability": (coef * pattern_pct + bookmaker_probability) / 2,
-            "bookmaker": None,
-            "market": None,
+            "bookmaker": BOOKMAKER_LABEL,
+            "market": odds if same_fav else None,
             "favourite": "home" if fav_home else "away",
-            "safe": None,
+            "safe": is_safe(odds) if same_fav else None,
         }
     if not odds:
-        return {**base, "has_odds": False, "needs_manual": True, "options": _manual_options(row, stats, status)}
+        return {**base, "has_odds": False, "needs_manual": True, "options": options}
 
     p = make_prediction(
         split, stats["matches"], odds, pattern_pct, row["home_name"], row["away_name"], pattern["min_side"],
@@ -357,11 +406,13 @@ def build_prediction(row, stats, status, odds_row, manual_row=None, soccerway_ro
         **base,
         "has_odds": True,
         "needs_manual": False,
+        "options": options,
         "odds_source": source,
         "code": p["code"],
         "label": p["label"],
         # A "doesn't lose" pick at the bookmaker's double chance odds when known, else at fair ones from the 1X2
         "odds": round((odds.get("double_chance") or {}).get(p["code"]) or p["odds"], 2),
+        "reverse": _reverse(p["code"], row["home_name"], row["away_name"], odds),
         "bookmaker_probability": bookmaker_probability,
         "pattern_coef": coef,
         "probability": (coef * pattern_pct + bookmaker_probability) / 2,
@@ -447,6 +498,87 @@ def delete_manual_odds(fixture_id: int):
     return {"deleted": bool(deleted)}
 
 
+class FilterPatterns(BaseModel):
+    default: bool
+    weaker: bool
+
+
+class SavedFilterBody(BaseModel):
+    patterns: FilterPatterns
+    minDefaultPct: float = Field(ge=0, le=100)
+    maxDefaultPct: float = Field(ge=0, le=100)
+    minProbability: float = Field(ge=0, le=100)
+    maxProbability: float = Field(ge=0, le=100)
+    minBookmaker: float = Field(ge=0, le=100)
+    maxBookmaker: float = Field(ge=0, le=100)
+
+
+def _saved_filter(row):
+    return {"id": row["id"], "filters": json.loads(row["filters"]), "color": row["color"], "created_at": row["created_at"]}
+
+
+# The dot colours a default-pattern filter can be given (the frontend's palette)
+FILTER_COLORS = ("emerald", "sky", "violet", "pink", "orange", "lime")
+
+
+class FilterColorBody(BaseModel):
+    color: Optional[Literal[FILTER_COLORS]] = None
+
+
+@app.get("/api/saved-filters")
+def list_saved_filters():
+    """The history page's quick filters, oldest first."""
+    conn = connect()
+    try:
+        rows = conn.execute("SELECT id, filters, color, created_at FROM saved_filters ORDER BY id").fetchall()
+    finally:
+        conn.close()
+    return [_saved_filter(r) for r in rows]
+
+
+@app.post("/api/saved-filters")
+def save_filter(body: SavedFilterBody):
+    """Save a quick filter; one already saved with the same values is returned as it is."""
+    filters = json.dumps(body.model_dump(), sort_keys=True, separators=(",", ":"))
+    conn = connect()
+    try:
+        with conn:
+            conn.execute(
+                "INSERT INTO saved_filters (filters, created_at) VALUES (?, ?) ON CONFLICT (filters) DO NOTHING",
+                (filters, int(time.time())),
+            )
+        row = conn.execute("SELECT id, filters, color, created_at FROM saved_filters WHERE filters = ?", (filters,)).fetchone()
+    finally:
+        conn.close()
+    return _saved_filter(row)
+
+
+@app.put("/api/saved-filters/{filter_id}/color")
+def set_saved_filter_color(filter_id: int, body: FilterColorBody):
+    """Set a quick filter's dot colour (null for the default one)."""
+    conn = connect()
+    try:
+        with conn:
+            conn.execute("UPDATE saved_filters SET color = ? WHERE id = ?", (body.color, filter_id))
+        row = conn.execute("SELECT id, filters, color, created_at FROM saved_filters WHERE id = ?", (filter_id,)).fetchone()
+    finally:
+        conn.close()
+    if row is None:
+        raise HTTPException(404, "no such saved filter")
+    return _saved_filter(row)
+
+
+@app.delete("/api/saved-filters/{filter_id}")
+def delete_saved_filter(filter_id: int):
+    conn = connect()
+    try:
+        with conn:
+            deleted = conn.execute("DELETE FROM saved_filters WHERE id = ?", (filter_id,)).rowcount
+    finally:
+        conn.close()
+    return {"deleted": bool(deleted)}
+
+
 class PublishPrediction(BaseModel):
     bet: Literal["w1", "w2", "x1", "x2"]
     odd: float
@@ -470,17 +602,47 @@ class PublishMatch(BaseModel):
     prediction: PublishPrediction
 
 
+class PublishSettings(BaseModel):
+    base_url: str = Field(pattern=r"^https?://[^\s/]+(/[^\s]*)?$")
+
+
+@app.get("/api/publish-settings")
+def get_publish_settings():
+    conn = connect()
+    try:
+        base = eltorneo.base_url(conn)
+    finally:
+        conn.close()
+    return {"base_url": base, "default_base_url": eltorneo.DEFAULT_BASE_URL, "path": eltorneo.PREDICTION_PATH}
+
+
+@app.put("/api/publish-settings")
+def save_publish_settings(body: PublishSettings):
+    """Set the el Torneo server's base URL the Publish button sends to."""
+    conn = connect()
+    try:
+        eltorneo.set_base_url(conn, body.base_url.strip().rstrip("/"))
+    finally:
+        conn.close()
+    return get_publish_settings()
+
+
 @app.post("/api/publish")
 def publish_match(body: PublishMatch):
     """Send a match to the el Torneo server, with the teams' short names added."""
     payload = body.model_dump()
     payload["team1ShortName"] = eltorneo.short_name(body.team1Name)
     payload["team2ShortName"] = eltorneo.short_name(body.team2Name)
+    conn = connect()
     try:
-        status, response = eltorneo.publish(payload)
-    except OSError as error:
-        raise HTTPException(502, f"el Torneo server unreachable: {error}")
-    return {"status": status, "response": response, "sent": payload}
+        base = eltorneo.base_url(conn)
+    finally:
+        conn.close()
+    try:
+        status, response = eltorneo.publish(base, payload)
+    except (OSError, ValueError) as error:
+        raise HTTPException(502, f"el Torneo server {base} unreachable: {error}")
+    return {"status": status, "response": response, "sent": payload, "url": base + eltorneo.PREDICTION_PATH}
 
 
 def _shown_prediction(prediction):
@@ -501,7 +663,7 @@ def _is_shown(row, prediction):
     """Whether the dashboard lists the match: started ones only with a prediction, finished ones
     only with one that is not low_probability."""
     prediction = _shown_prediction(prediction)
-    phase = _phase(row["status"])
+    phase = _phase(row["status"], row["kickoff"])
     if phase in ("live", "finished") and not prediction:
         return False
     return not (phase == "finished" and prediction.get("low_probability"))
@@ -557,7 +719,7 @@ def last_matches(
             "fixture_id": row["fixture_id"],
             "kickoff": row["kickoff"],
             "status": row["status"],
-            "phase": _phase(row["status"]),
+            "phase": _phase(row["status"], row["kickoff"]),
             "elapsed": row["elapsed"],
             "round": row["round"],
             "league": {
@@ -581,6 +743,10 @@ def history(start: int = Query(..., description="unix timestamp"), end: int = Qu
     history page to filter by pattern and probability. Low-probability ones are included too."""
     if end < start:
         raise HTTPException(400, "end must not be before start")
+    return _history_items(start, end)
+
+
+def _history_items(start, end):
     result = []
     for row, _status, prediction in _match_items(start, end):
         if _phase(row["status"]) != "finished":
@@ -606,7 +772,130 @@ def history(start: int = Query(..., description="unix timestamp"), end: int = Qu
             "default_pattern_pct": prediction["default_pattern_pct"],
             "odds_source": prediction["odds_source"],
             "result": prediction["result"],
+            "reverse": prediction["reverse"],
         })
+    return result
+
+
+# The app's track record given to the AI analysis starts here (the history page's start)
+ANALYSIS_HISTORY_START = int(datetime(2026, 9, 1, tzinfo=timezone.utc).timestamp())
+
+
+def _stored_analysis(conn, fixture_id):
+    row = conn.execute("SELECT result FROM analyses WHERE fixture_id = ?", (fixture_id,)).fetchone()
+    return json.loads(row["result"]) if row else None
+
+
+def _all_saved_filters():
+    conn = connect()
+    try:
+        return [_saved_filter(r) for r in conn.execute("SELECT * FROM saved_filters ORDER BY id")]
+    finally:
+        conn.close()
+
+
+def _ai_record(history):
+    """How the AI's verdicts did: only those made before kick-off, settled by the prediction's result."""
+    by_fixture = {h["fixture_id"]: h for h in history}
+    conn = connect()
+    try:
+        rows = conn.execute("SELECT result FROM analyses").fetchall()
+    finally:
+        conn.close()
+    return {
+        "live": _verdict_record([(json.loads(r["result"]), by_fixture) for r in rows], backtest=False),
+        "backtest": _verdict_record([(json.loads(r["result"]), by_fixture) for r in rows], backtest=True),
+    }
+
+
+def _verdict_record(analyses, backtest):
+    """Live: verdicts made before kick-off. Backtest: verdicts on started matches made from pre-match data."""
+    bets, skips = [], []
+    for a, by_fixture in analyses:
+        h = by_fixture.get(a["fixture_id"])
+        if not h or bool(a.get("backtest")) != backtest:
+            continue
+        if not backtest and a["created_at"] >= h["kickoff"]:
+            continue
+        v = a["verdict"]
+        if v["verdict"] == "skip":
+            skips.append(h["result"])
+            continue
+        won = (h["result"] == "won") == (v["verdict"] == "bet")
+        odds = v.get("bet_odds") or (h["odds"] if v["verdict"] == "bet" else (h["reverse"] or {}).get("odds"))
+        if not odds:
+            continue
+        bets.append({"won": won, "stake": v["stake"], "profit": v["stake"] * (odds - 1) if won else -v["stake"], "odds": odds})
+    staked = sum(b["stake"] for b in bets)
+    profit = sum(b["profit"] for b in bets)
+    return {
+        "bets": len(bets),
+        "won": sum(b["won"] for b in bets),
+        "lost": sum(not b["won"] for b in bets),
+        "staked_usd": staked,
+        "profit_usd": round(profit, 2),
+        "roi_pct": round(profit / staked * 100, 1) if staked else None,
+        "skips": len(skips),
+        "skipped_picks_that_lost": skips.count("lost"),
+        "skipped_picks_that_won": skips.count("won"),
+    }
+
+
+@app.get("/api/analysis-record")
+def analysis_record():
+    """The AI verdicts' scorecards: live (made before kick-off) and backtest (made later from pre-match data)."""
+    return _ai_record(_history_items(ANALYSIS_HISTORY_START, int(time.time())))
+
+
+@app.get("/api/analysis/{fixture_id}")
+def get_analysis(fixture_id: int):
+    """The last AI verdict on the match's prediction, or null."""
+    conn = connect()
+    try:
+        return _stored_analysis(conn, fixture_id)
+    finally:
+        conn.close()
+
+
+@app.post("/api/analysis/{fixture_id}")
+def run_analysis(fixture_id: int):
+    """Asks Claude whether to bet the match's prediction, its opposite, or skip, and how much; keeps the
+    answer. Takes up to a minute or two (a few API-Football requests and one Claude request)."""
+    conn = connect()
+    try:
+        fixture = conn.execute("SELECT kickoff, league_id FROM fixtures WHERE fixture_id = ?", (fixture_id,)).fetchone()
+    finally:
+        conn.close()
+    if not fixture:
+        raise HTTPException(404, "Unknown fixture")
+    item = next(
+        (it for it in _match_items(fixture["kickoff"], fixture["kickoff"], fixture["league_id"]) if it[0]["fixture_id"] == fixture_id),
+        None,
+    )
+    if not item or not item[2] or item[2].get("pending_rebuild") or not item[2].get("has_odds"):
+        raise HTTPException(400, "This match has no prediction with odds to analyse")
+    row, _status, prediction = item
+    now = int(time.time())
+    # A match already started is a backtest: only what was known before kick-off (picks settled before it,
+    # filters saved before it, no live AI record)
+    as_of = row["kickoff"] if row["kickoff"] <= now else None
+    all_history = _history_items(ANALYSIS_HISTORY_START, now)
+    history = [h for h in all_history if h["fixture_id"] != fixture_id and (as_of is None or h["kickoff"] < as_of)]
+    saved = [s for s in _all_saved_filters() if as_of is None or s["created_at"] < as_of]
+    try:
+        result = analyse.analyse(dict(row), prediction, history, saved, as_of)
+    except analyse.AnalyseError as error:
+        raise HTTPException(error.status, str(error))
+    conn = connect()
+    try:
+        with conn:
+            conn.execute(
+                "INSERT INTO analyses (fixture_id, result, created_at) VALUES (?, ?, ?) "
+                "ON CONFLICT (fixture_id) DO UPDATE SET result = excluded.result, created_at = excluded.created_at",
+                (fixture_id, json.dumps(result), result["created_at"]),
+            )
+    finally:
+        conn.close()
     return result
 
 

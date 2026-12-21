@@ -44,7 +44,6 @@ SETTLED_AFTER_SECONDS = 3 * 60 * 60
 # What a row holds: 0 = 1X2 only, 1 = 1X2 and double chance. Rows of an older version are read again
 MARKETS_VERSION = 1
 NOT_STARTED_STATUSES = {"NS", "TBD"}
-FINISHED_STATUSES = {"FT", "AET", "PEN"}
 
 # Matching a fixture to a Soccerway match: each team at least this similar (0..1), the kick-off at most this far
 MIN_TEAM_SCORE = 0.75
@@ -88,9 +87,20 @@ def _get(url):
         return response.read().decode("utf-8", "replace")
 
 
+# A match's stage detail (field AC) when it is over, as API-Football's short status
+FINISHED_DETAILS = {"3": "FT", "10": "AET", "11": "PEN"}
+
+
+def _goals(value):
+    return int(value) if value is not None and value.isdigit() else None
+
+
 def parse_events(html):
     """Matches embedded in a Soccerway competition page: records "~AA÷<id>¬AD÷<kick-off>¬...",
-    fields "key÷value" separated by "¬"."""
+    fields "key÷value" separated by "¬".
+
+    status is API-Football's short status (FT, AET, PEN) of a finished match, else None; home_goals and
+    away_goals its score (AG / AH)."""
     events = {}
     for record in html.split("~AA÷")[1:]:
         record = record.split("~", 1)[0]
@@ -102,6 +112,9 @@ def parse_events(html):
             "kickoff": int(fields["AD"]),
             "home": fields["AE"],
             "away": fields["AF"],
+            "status": FINISHED_DETAILS.get(fields.get("AC")) if fields.get("AB") == "3" else None,
+            "home_goals": _goals(fields.get("AG")),
+            "away_goals": _goals(fields.get("AH")),
             "url": (
                 f"{BASE_URL}/match/{fields['WU']}-{fields['PX']}/{fields['WV']}-{fields['PY']}"
                 f"/odds/1x2-odds/full-time/?mid={fields['AA']}"
@@ -270,59 +283,38 @@ class OddsBrowser:
         self._page = context.new_page()
 
     def _one_x_bet_row(self, url):
-        """(values, live) of a Soccerway odds tab: values are the three 1xBet odds in the tab's column
-        order, or None when 1xBet has no complete odds there; live is whether 1xBet's in-play betting is
-        open on the match (None when the page's odds data was not seen)."""
+        """The three 1xBet odds of a Soccerway odds tab in the tab's column order, or None when 1xBet has
+        no complete odds there. While a match is played the tab keeps showing 1xBet's prematch closing
+        odds (seen with the score already 1-2), whatever its in-play offers."""
         if self._page is None:
             self._start()
         page = self._page
-        live = []
-
-        def on_response(response):
-            # The odds table is drawn from this request; it tells live odds from prematch ones
-            if "pq_graphql" in response.url and "eventId=" in response.url:
-                try:
-                    live.append(_one_x_bet_live(response.json()))
-                except Exception:
-                    pass
-
-        page.on("response", on_response)
+        page.goto(url, wait_until="domcontentloaded", timeout=PAGE_TIMEOUT_MS)
         try:
-            page.goto(url, wait_until="domcontentloaded", timeout=PAGE_TIMEOUT_MS)
+            page.wait_for_selector(".ui-table__row", timeout=ODDS_TABLE_TIMEOUT_MS)
+        except Exception:
+            return None  # no odds table: no bookmaker has odds for the match
+        row = page.query_selector(f'.ui-table__row:has([data-analytics-bookmaker-id="{ONE_X_BET_ID}"])')
+        if row is None:
+            return None
+        values = []
+        for cell in row.query_selector_all(".oddsCell__odd"):
             try:
-                page.wait_for_selector(".ui-table__row", timeout=ODDS_TABLE_TIMEOUT_MS)
-            except Exception:
-                return None, None  # no odds table: no bookmaker has odds for the match
-            flag = next((x for x in live if x is not None), None)
-            row = page.query_selector(f'.ui-table__row:has([data-analytics-bookmaker-id="{ONE_X_BET_ID}"])')
-            if row is None:
-                return None, flag
-            values = []
-            for cell in row.query_selector_all(".oddsCell__odd"):
-                try:
-                    values.append(float(cell.inner_text().strip()))
-                except ValueError:
-                    return None, flag  # a market closed ("-")
-            if len(values) != 3 or min(values) <= 1:
-                return None, flag
-            return values, flag
-        finally:
-            page.remove_listener("response", on_response)
+                values.append(float(cell.inner_text().strip()))
+            except ValueError:
+                return None  # a market closed ("-")
+        if len(values) != 3 or min(values) <= 1:
+            return None
+        return values
 
     def odds(self, url):
-        """1xBet's {"w1", "x", "w2", "dc_1x", "dc_12", "dc_x2", "live"} of a match from its Soccerway 1X2
-        odds page, or None when 1xBet has no complete 1X2 odds. The dc_ values are None when 1xBet has no
-        double chance. live: 1xBet's in-play betting is open, so the odds shown are live ones, not
-        prematch (None when unknown)."""
-        one_x_two, live = self._one_x_bet_row(url)
+        """1xBet's {"w1", "x", "w2", "dc_1x", "dc_12", "dc_x2"} of a match from its Soccerway 1X2 odds page,
+        or None when 1xBet has no complete 1X2 odds. The dc_ values are None when 1xBet has no double chance."""
+        one_x_two = self._one_x_bet_row(url)
         if one_x_two is None:
             return None
-        double_chance, dc_live = self._one_x_bet_row(url.replace("/1x2-odds/", "/double-chance/"))
-        flags = (live, dc_live)
-        return {
-            **dict(zip(("w1", "x", "w2", "dc_1x", "dc_12", "dc_x2"), (*one_x_two, *(double_chance or (None,) * 3)))),
-            "live": True if True in flags else (False if False in flags else None),
-        }
+        double_chance = self._one_x_bet_row(url.replace("/1x2-odds/", "/double-chance/"))
+        return dict(zip(("w1", "x", "w2", "dc_1x", "dc_12", "dc_x2"), (*one_x_two, *(double_chance or (None,) * 3))))
 
     def league_rows(self, path):
         """Matches on the rendered league page, which unlike the plain HTML also lists today's and live
@@ -371,28 +363,6 @@ class OddsBrowser:
         self.close()
 
 
-def _one_x_bet_live(data):
-    """Whether Soccerway's odds data (its pq_graphql answer) has 1xBet's full-time in-play betting open,
-    None without 1xBet's full-time odds in it."""
-    odds = (((data or {}).get("data") or {}).get("findOddsByEventId") or {}).get("odds") or []
-    flags = [
-        bool(o.get("hasLiveBettingOffers"))
-        for o in odds
-        if str(o.get("bookmakerId")) == str(ONE_X_BET_ID) and o.get("bettingScope") == "FULL_TIME"
-    ]
-    return any(flags) if flags else None
-
-
-def _shows_live_odds(odds, fixture, now):
-    """Whether odds read now are 1xBet's live ones: after kick-off while its in-play betting is open.
-    Without the flag, a match in play (by its status) is taken as showing live odds."""
-    if now < fixture["kickoff"]:
-        return False
-    if odds["live"] is not None:
-        return odds["live"]
-    return fixture["status"] not in NOT_STARTED_STATUSES | FINISHED_STATUSES
-
-
 def _needs_fetch(cached, fixture, now):
     if cached is None:
         return True
@@ -437,25 +407,6 @@ def _wants_read(conn, fixture, force):
     return _needs_fetch(cached, fixture, int(time.time()))
 
 
-def _keep_prematch(conn, fixture, cached, url, swapped, now):
-    """Live odds were read: store none of them. The read time stays short of SETTLED_AFTER_SECONDS after
-    kick-off, so the after-the-match read still comes; without odds yet the missing retry keeps going."""
-    fixture_id = fixture["fixture_id"]
-    with conn:
-        if cached is None:
-            conn.execute(
-                "INSERT INTO soccerway_odds (fixture_id, match_url, swapped, markets, fetched_at) VALUES (?, ?, ?, ?, ?)",
-                (fixture_id, url, int(swapped), MARKETS_VERSION, now),
-            )
-            return
-        fetched_at = now if cached["w1"] is None else min(now, fixture["kickoff"] + SETTLED_AFTER_SECONDS - 1)
-        conn.execute(
-            "UPDATE soccerway_odds SET fetched_at = ?, match_url = COALESCE(match_url, ?), "
-            "swapped = CASE WHEN match_url IS NULL THEN ? ELSE swapped END WHERE fixture_id = ?",
-            (fetched_at, url, int(swapped), fixture_id),
-        )
-
-
 def _read_and_store(conn, fixture, browser):
     """Read the fixture's 1xBet odds and save them. A match found before is opened by its saved link."""
     fixture_id = fixture["fixture_id"]
@@ -473,13 +424,6 @@ def _read_and_store(conn, fixture, browser):
         url = event["url"] if event else None
     odds = browser.odds(url) if url else None
     now = int(time.time())
-    if odds is not None and _shows_live_odds(odds, fixture, now):
-        # Soccerway shows 1xBet's live odds while the match is played, and its prematch closing ones again
-        # once it is over: keep the prematch odds we have, and read again after the match
-        _keep_prematch(conn, fixture, cached, url, swapped, now)
-        return
-    if odds is not None:
-        del odds["live"]
     if odds and swapped:
         odds = {
             "w1": odds["w2"], "x": odds["x"], "w2": odds["w1"],

@@ -1,7 +1,8 @@
 import { FileText, RotateCcw, Save, Search } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { fetchDataFile, fetchLeagueTotals, saveDataFile } from "../api";
-import type { LeagueTotal } from "../types";
+import type { LeagueTotal, Pattern } from "../types";
+import { PatternList } from "./MatchCard";
 
 const fileOfHash = (): number | null => {
   const id = Number(window.location.hash.match(/^#\/files\/(\d+)/)?.[1]);
@@ -49,6 +50,56 @@ function check(content: string): Check {
   }
   if (!hasSplit) return { error: `Round r${current} has no split line`, rounds: seen.size, wins, losses };
   return { error: null, rounds: seen.size, wins, losses };
+}
+
+// Matches per round -> default minimum on each side (round_stats.MIN_SIDE_BY_MATCHES)
+const MIN_SIDE_BY_MATCHES: Record<number, number> = { 12: 5, 11: 4, 10: 4, 9: 3, 8: 3, 7: 2, 6: 2 };
+
+interface PatternStats {
+  matches: number;
+  minSide: number | null;
+  latest: number;
+  latestSplit: [number, number];
+  latestFinished: boolean;
+  patterns: Pattern[];
+}
+
+/** The league's patterns from the file's text, as the backend's _league_stats computes them: every round but
+ *  an unfinished latest one counts; ✓ marks the patterns the unfinished latest round already fits. */
+function patternStats(content: string): PatternStats | null {
+  const rounds = new Map<number, [number, number]>();
+  let current: number | null = null;
+  for (const raw of content.split("\n")) {
+    const line = raw.trim();
+    const round = line.match(/^r(\d+)$/);
+    const split = line.match(/^(\d+)\s+(\d+)$/);
+    if (round) current = Number(round[1]);
+    else if (split && current !== null) rounds.set(current, [Number(split[1]), Number(split[2])]);
+  }
+  if (rounds.size === 0) return null;
+  const matches = Math.max(...[...rounds.values()].map(([w, n]) => w + n));
+  const latest = Math.max(...rounds.keys());
+  const latestSplit = rounds.get(latest)!;
+  const latestFinished = latestSplit[0] + latestSplit[1] === matches;
+  const finished = [...rounds].filter(([n]) => n !== latest || latestFinished).map(([, s]) => s);
+  const minSide = MIN_SIDE_BY_MATCHES[matches] ?? null;
+  const fits = ([w, n]: [number, number], side: number) => w >= side && n >= side;
+  const patterns: Pattern[] = [];
+  if (minSide !== null) {
+    for (let side = 1; side <= Math.floor(matches / 2); side++) {
+      const positive = finished.filter((s) => fits(s, side)).length;
+      patterns.push({
+        min_side: side,
+        text: `${side} ${matches - side} .. ${matches - side} ${side}`,
+        positive,
+        total: finished.length,
+        pct: finished.length ? (positive / finished.length) * 100 : 0,
+        default: side === minSide,
+        round_fits: latestFinished ? null : fits(latestSplit, side),
+      });
+    }
+  }
+  return { matches, minSide, latest, latestSplit, latestFinished, patterns };
 }
 
 /** Edit a league's data/<id>.txt from the browser. */
@@ -121,6 +172,7 @@ export default function Files() {
   }, [leagueId]);
 
   const result = useMemo(() => check(text), [text]);
+  const stats = useMemo(() => (result.error ? null : patternStats(text)), [text, result.error]);
 
   const onSave = useCallback(async () => {
     if (leagueId === null || !dirtyRef.current || result.error) return;
@@ -234,6 +286,26 @@ export default function Files() {
             {(result.error || error) && (
               <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-4 py-2.5 text-sm text-rose-200">
                 {result.error ?? error}
+              </div>
+            )}
+
+            {!loading && stats && (
+              <div className="rounded-2xl border border-white/10 bg-zinc-900/60 p-3">
+                <div className="mb-1 flex flex-wrap items-center justify-between gap-2 text-[11px] text-zinc-500">
+                  <span>
+                    {stats.matches} matches per round
+                    {stats.minSide !== null && <> · default min {stats.minSide}</>}
+                  </span>
+                  <span className="tabular">
+                    Latest r{stats.latest}: {stats.latestSplit[0]} {stats.latestSplit[1]}
+                    {stats.latestFinished ? " (finished, counted)" : " (unfinished, ✓ = fits so far)"}
+                  </span>
+                </div>
+                {stats.patterns.length > 0 ? (
+                  <PatternList patterns={stats.patterns} />
+                ) : (
+                  <p className="text-xs text-zinc-500">No pattern for {stats.matches} matches per round</p>
+                )}
               </div>
             )}
 

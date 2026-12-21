@@ -70,6 +70,27 @@ CREATE TABLE IF NOT EXISTS manual_odds (
     saved_at   INTEGER NOT NULL
 );
 
+-- Dashboard settings changed from the web page (e.g. the el Torneo server's base URL)
+CREATE TABLE IF NOT EXISTS settings (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+-- The history page's quick filters: filters is the slider values as canonical JSON (sorted keys),
+-- unique so the same filter is saved once
+CREATE TABLE IF NOT EXISTS saved_filters (
+    id         INTEGER PRIMARY KEY,
+    filters    TEXT NOT NULL UNIQUE,
+    created_at INTEGER NOT NULL
+);
+
+-- Claude's latest verdict on a prediction (analyse.py): result is the JSON the API returns
+CREATE TABLE IF NOT EXISTS analyses (
+    fixture_id INTEGER PRIMARY KEY,
+    result     TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS fixtures_round ON fixtures (league_id, season, round, kickoff);
 CREATE INDEX IF NOT EXISTS fixtures_kickoff ON fixtures (kickoff);
 """
@@ -91,6 +112,9 @@ def connect():
     ):
         if column not in columns:
             conn.execute(f"ALTER TABLE soccerway_odds ADD COLUMN {column} {definition}")
+    # A saved filter's dot colour (default-pattern filters only), null for the default one
+    if "color" not in {r[1] for r in conn.execute("PRAGMA table_info(saved_filters)")}:
+        conn.execute("ALTER TABLE saved_filters ADD COLUMN color TEXT")
     return conn
 
 

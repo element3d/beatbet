@@ -1,7 +1,8 @@
 import { format } from "date-fns";
-import { useState } from "react";
-import { deleteManualOdds, publishMatch, saveManualOdds } from "../api";
+import { useEffect, useState } from "react";
+import { publishMatch, saveManualOdds } from "../api";
 import type { LastMatch, Pattern, PickOptions, Prediction, RoundStatus, Team } from "../types";
+import AnalysePanel from "./AnalysePanel";
 import SavedFilters from "./SavedFilters";
 
 const STATUS_LABELS: Record<string, string> = {
@@ -47,7 +48,11 @@ function TimeColumn({ match }: { match: LastMatch }) {
           Live
         </span>
         <span className="font-mono text-lg font-semibold text-white tabular">
-          {match.status === "HT" ? "HT" : `${match.elapsed ?? 0}'`}
+          {match.status === "HT"
+            ? "HT"
+            : match.status === "INT" || match.status === "SUSP"
+              ? <span title="The API reports play interrupted; the match may already have resumed" className="text-sm text-amber-300">Paused</span>
+              : `${match.elapsed ?? 0}'`}
         </span>
       </div>
     );
@@ -141,7 +146,7 @@ function RoundBar({ status }: { status: RoundStatus }) {
 }
 
 /** How often the league's finished rounds fit each pattern; ✓ when this round already fits it. */
-function PatternList({ patterns }: { patterns: Pattern[] }) {
+export function PatternList({ patterns }: { patterns: Pattern[] }) {
   return (
     <div className="space-y-1 border-t border-white/5 pt-2">
       <div className="text-[10px] font-medium uppercase tracking-wider text-zinc-500">League fits</div>
@@ -239,10 +244,33 @@ const STRENGTH_STYLES = {
 } as const;
 
 /** Choose the favourite, see the pick it gives, and save that pick's odds by hand. */
-function ManualOddsForm({ match, options, onChanged }: { match: LastMatch; options: PickOptions; onChanged: () => void }) {
+function ManualOddsForm({
+  match,
+  options,
+  onChanged,
+  initialFavourite,
+  initialOdds,
+  compact,
+}: {
+  match: LastMatch;
+  options: PickOptions;
+  onChanged: () => void;
+  initialFavourite?: "home" | "away";
+  initialOdds?: number;
+  /** Inside a card that already shows the pick: no pick preview. */
+  compact?: boolean;
+}) {
   const sides = (["home", "away"] as const).filter((s) => options[s]);
-  const [favourite, setFavourite] = useState<"home" | "away" | null>(sides.length === 1 ? sides[0] : null);
-  const [odds, setOdds] = useState("");
+  const [favourite, setFavourite] = useState<"home" | "away" | null>(
+    initialFavourite && options[initialFavourite] ? initialFavourite : sides.length === 1 ? sides[0] : null,
+  );
+  const [odds, setOdds] = useState(initialOdds != null ? initialOdds.toFixed(2) : "");
+  // Follow the odds the card shows when they change (a refresh or another save)
+  useEffect(() => {
+    if (initialOdds != null) setOdds(initialOdds.toFixed(2));
+    if (initialFavourite && options[initialFavourite]) setFavourite(initialFavourite);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [initialOdds, initialFavourite]);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -259,6 +287,7 @@ function ManualOddsForm({ match, options, onChanged }: { match: LastMatch; optio
       onChanged();
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
+    } finally {
       setSaving(false);
     }
   };
@@ -284,7 +313,7 @@ function ManualOddsForm({ match, options, onChanged }: { match: LastMatch; optio
           ))}
         </div>
       </div>
-      {pick && (
+      {pick && !compact && (
         <div className="flex flex-wrap items-baseline gap-x-2 text-sm">
           <span className="rounded-lg bg-zinc-200 px-2 py-0.5 font-mono text-xs font-bold text-zinc-950">{pick.code}</span>
           <span className="font-semibold text-white">{pick.label}</span>
@@ -336,10 +365,6 @@ function PredictionPanel({ prediction, match, onChanged }: { prediction: Predict
   const p = prediction;
   const side = p.pick_fav_wins ? "fav wins" : "fav doesn't win";
   const style = STRENGTH_STYLES[p.strength];
-  const clearManual = async () => {
-    await deleteManualOdds(match.fixture_id).catch(() => null);
-    onChanged();
-  };
   return (
     <div
       className={[
@@ -366,15 +391,6 @@ function PredictionPanel({ prediction, match, onChanged }: { prediction: Predict
           <span title={style.hint} className={["rounded-full px-2 py-0.5 text-[10px] font-semibold ring-1", style.tag].join(" ")}>
             {style.label}
           </span>
-          {p.odds_source === "manual" && (
-            <button
-              onClick={clearManual}
-              title="Odds entered by hand. Click to clear them and enter again"
-              className="rounded-full bg-violet-500/15 px-2 py-0.5 text-[10px] font-semibold text-violet-300 ring-1 ring-violet-500/30 transition hover:bg-violet-500/25"
-            >
-              Manual odds ✕
-            </button>
-          )}
           {p.odds_source === "soccerway" && (
             <a
               href={p.odds_check.soccerway_url ?? undefined}
@@ -451,7 +467,7 @@ function PredictionPanel({ prediction, match, onChanged }: { prediction: Predict
           <div className="mt-1 text-[10px] text-zinc-500 tabular">
             ({p.pattern_coef === 1 ? "" : `${p.pattern_coef} × `}pattern{" "}
             {p.pattern_pct.toFixed(1)}% +{" "}
-            {p.odds_source === "manual" ? "1/odds" : "bookmaker"} {p.bookmaker_probability?.toFixed(1)}%) / 2
+            {p.corrected || p.odds_source === "manual" ? "1/odds" : "bookmaker"} {p.bookmaker_probability?.toFixed(1)}%) / 2
           </div>
           {p.probability != null && (
             <SavedFilters
@@ -462,6 +478,20 @@ function PredictionPanel({ prediction, match, onChanged }: { prediction: Predict
                 odds: p.odds ?? 0,
               }}
             />
+          )}
+          <AnalysePanel fixtureId={match.fixture_id} started={match.phase !== "upcoming"} />
+          {p.options && (
+            <div className="mt-2.5 border-t border-white/5 pt-2">
+              <ManualOddsForm
+                key={match.fixture_id}
+                match={match}
+                options={p.options}
+                onChanged={onChanged}
+                initialFavourite={p.favourite}
+                initialOdds={p.odds}
+                compact
+              />
+            </div>
           )}
         </>
       ) : (
@@ -534,6 +564,54 @@ export const markedNoPrediction = (match: LastMatch) =>
   match.round_status.state !== "no_data" &&
   (match.round_status.remaining === 1 || defaultPatternFits(match));
 
+/** Publishes the match to the el Torneo app with its prediction, or with reverse the opposite pick
+ *  (W1 <-> X2, W2 <-> 1X) at its own odds, which wins exactly when the original loses. */
+function PublishButton({ match, amount, reverse = false, label }: { match: LastMatch; amount: number; reverse?: boolean; label?: string }) {
+  const [state, setState] = useState<"idle" | "sending" | "done" | "failed">("idle");
+  const [info, setInfo] = useState<string>("");
+  const publish = async () => {
+    if (amount <= 0) return;
+    setState("sending");
+    try {
+      const r = await publishMatch(match, amount, reverse);
+      const ok = r.status >= 200 && r.status < 300;
+      setState(ok ? "done" : "failed");
+      setInfo(`HTTP ${r.status}: ${r.response}\n\nSent: ${JSON.stringify(r.sent, null, 2)}`);
+    } catch (e) {
+      setState("failed");
+      setInfo(e instanceof Error ? e.message : String(e));
+    }
+  };
+  const idle = reverse ? (label ?? "Reverse") : "Publish";
+  const rev = match.prediction && !match.prediction.pending_rebuild ? match.prediction.reverse : undefined;
+  return (
+    <button
+      onClick={publish}
+      disabled={state === "sending" || amount <= 0}
+      title={
+        info ||
+        (amount <= 0
+          ? "Enter the amount first"
+          : reverse
+            ? `Publish the opposite pick (${rev?.code} @ ${rev?.odds}) to the el Torneo app: it wins exactly when the original loses`
+            : "Publish this match and its prediction to the el Torneo app")
+      }
+      className={[
+        "cursor-pointer rounded-lg px-4 py-1.5 text-sm font-semibold text-white shadow-lg transition active:scale-95 disabled:cursor-not-allowed disabled:opacity-60",
+        state === "done"
+          ? "bg-emerald-600 shadow-emerald-500/30 hover:bg-emerald-500"
+          : state === "failed"
+            ? "bg-rose-600 shadow-rose-500/30 hover:bg-rose-500"
+            : reverse
+              ? "bg-amber-600 shadow-amber-500/30 hover:bg-amber-500"
+              : "bg-indigo-500 shadow-indigo-500/30 hover:bg-indigo-400",
+      ].join(" ")}
+    >
+      {state === "sending" ? "Publishing…" : state === "done" ? "Published ✓" : state === "failed" ? "Failed ✗" : idle}
+    </button>
+  );
+}
+
 export default function MatchCard({ match, onChanged }: { match: LastMatch; onChanged: () => void }) {
   const showScore = match.phase === "live" || match.phase === "finished";
   const isDecider = match.round_status?.state === "open";
@@ -545,23 +623,11 @@ export default function MatchCard({ match, onChanged }: { match: LastMatch; onCh
   const defaultFits = defaultPatternFits(match);
   // Only a full prediction (pick and odds) can be published
   const canPublish = !!match.prediction && !match.prediction.pending_rebuild && match.prediction.has_odds;
-  const [publishState, setPublishState] = useState<"idle" | "sending" | "done" | "failed">("idle");
-  const [publishInfo, setPublishInfo] = useState<string>("");
+  // The opposite pick (as on the Bad page) can be published only with its own bookmaker odds
+  const reversePick = match.prediction && !match.prediction.pending_rebuild ? match.prediction.reverse : undefined;
+  const canPublishReverse = canPublish && !!reversePick?.code && reversePick.odds != null;
   const [amount, setAmount] = useState<string>("");
   const amountValue = /^\d+$/.test(amount) ? parseInt(amount, 10) : 0;
-  const publish = async () => {
-    if (amountValue <= 0) return;
-    setPublishState("sending");
-    try {
-      const r = await publishMatch(match, amountValue);
-      const ok = r.status >= 200 && r.status < 300;
-      setPublishState(ok ? "done" : "failed");
-      setPublishInfo(`HTTP ${r.status}: ${r.response}\n\nSent: ${JSON.stringify(r.sent, null, 2)}`);
-    } catch (e) {
-      setPublishState("failed");
-      setPublishInfo(e instanceof Error ? e.message : String(e));
-    }
-  };
   return (
     <article
       className={[
@@ -588,30 +654,12 @@ export default function MatchCard({ match, onChanged }: { match: LastMatch; onCh
           placeholder="Amount"
           value={amount}
           onChange={(e) => setAmount(e.target.value)}
-          onKeyDown={(e) => e.key === "Enter" && publish()}
-          className="w-24 rounded-lg border border-white/10 bg-zinc-800 px-2 py-1.5 text-sm font-mono tabular text-white placeholder:text-zinc-500 focus:border-indigo-400 focus:outline-none [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
+                    className="w-24 rounded-lg border border-white/10 bg-zinc-800 px-2 py-1.5 text-sm font-mono tabular text-white placeholder:text-zinc-500 focus:border-indigo-400 focus:outline-none [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
         />
-        <button
-          onClick={publish}
-          disabled={publishState === "sending" || amountValue <= 0}
-          title={publishInfo || (amountValue > 0 ? "Publish this match and its prediction to the el Torneo app" : "Enter the amount first")}
-          className={[
-            "cursor-pointer rounded-lg px-4 py-1.5 text-sm font-semibold text-white shadow-lg transition active:scale-95 disabled:cursor-not-allowed disabled:opacity-60",
-            publishState === "done"
-              ? "bg-emerald-600 shadow-emerald-500/30 hover:bg-emerald-500"
-              : publishState === "failed"
-                ? "bg-rose-600 shadow-rose-500/30 hover:bg-rose-500"
-                : "bg-indigo-500 shadow-indigo-500/30 hover:bg-indigo-400",
-          ].join(" ")}
-        >
-          {publishState === "sending"
-            ? "Publishing…"
-            : publishState === "done"
-              ? "Published ✓"
-              : publishState === "failed"
-                ? "Failed ✗"
-                : "Publish"}
-        </button>
+        <PublishButton match={match} amount={amountValue} />
+        {canPublishReverse && (
+          <PublishButton match={match} amount={amountValue} reverse label={`Reverse ${reversePick!.code}`} />
+        )}
         </div>
       )}
       <TimeColumn match={match} />

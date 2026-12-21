@@ -42,6 +42,7 @@ LEAGUE_NAMES = {
     186: "Algeria Ligue 1",
     197: "Greece Super League",
     200: "Morocco Botola Pro",
+    201: "Morocco Botola 2",
     203: "Turkey Super Lig",
     204: "Turkey 1. Lig",
     207: "Switzerland Super League",
@@ -153,6 +154,7 @@ SOCCERWAY_LEAGUES = {
     186: "algeria/ligue-1",
     197: "greece/super-league",
     200: "morocco/botola-pro",
+    201: "morocco/botola-2",
     203: "turkey/super-lig",
     204: "turkey/1-lig",
     207: "switzerland/super-league",
@@ -228,6 +230,8 @@ DEFAULT_SEASON = 2026
 LEAGUE_SEASONS = {
     # J1 moved to autumn-spring: 2026 is the short Feb-Jun 2026 tournament, Aug 2026 - Jun 2027 is 2027
     98: 2027,
+    # V.League 1 Sep 2026 - May 2027 is labelled 2027
+    340: 2027,
 }
 
 # Leagues whose API-Football id holds several groups, mapped to the group we track:

@@ -1,15 +1,17 @@
 import { format } from "date-fns";
 import { useEffect, useMemo, useState } from "react";
-import { fetchHistory } from "../api";
-import { oddsBucket, oddsPct, whole } from "./findBest";
+import { createSavedFilter, deleteSavedFilter, fetchHistory, fetchSavedFilters, setSavedFilterColor } from "../api";
+import { oddsBucket, oddsPct, whole, type Goal } from "./findBest";
 import TodayMatches from "./TodayMatches";
 import FindBestWorker from "./findBest.worker?worker";
+import OddsBands from "./OddsBands";
 
 export { oddsPct };
 import type { HistoryItem } from "../types";
 
 /** Predictions are taken from this day on, up to now. */
-export const HISTORY_START = new Date(2026, 9, 1);
+export const HISTORY_START = new Date(2026, 8, 1);
+const HISTORY_POLL_MS = 60_000;
 
 export const PATTERNS = [
   { strength: "default", label: "Default", dot: "bg-emerald-400" },
@@ -35,22 +37,82 @@ export interface Filters {
 
 export interface SavedFilter {
   id: number;
+  /** Unix time it was saved: predictions before it were seen when choosing it */
+  created_at?: number;
   filters: Filters;
+  /** The default pattern's dot colour (a FILTER_COLORS key), null for the pattern's own. */
+  color?: string | null;
 }
 
-const SAVED_KEY = "history.savedFilters";
+/** The colours a saved filter's default-pattern dot can be given, to tell those filters apart; the
+ *  weaker pattern's dot stays gold. Class names are spelled out so Tailwind keeps them. */
+export const FILTER_COLORS = [
+  { key: "emerald", dot: "bg-emerald-400", label: "Green" },
+  { key: "sky", dot: "bg-sky-400", label: "Blue" },
+  { key: "violet", dot: "bg-violet-400", label: "Violet" },
+  { key: "pink", dot: "bg-pink-400", label: "Pink" },
+  { key: "orange", dot: "bg-orange-500", label: "Orange" },
+  { key: "lime", dot: "bg-lime-300", label: "Lime" },
+] as const;
 
-export const loadSaved = (): SavedFilter[] => {
-  try {
-    const list = JSON.parse(localStorage.getItem(SAVED_KEY) ?? "[]");
-    // Filters saved before the ≤ sliders existed keep no upper limit
-    return Array.isArray(list)
-      ? list.map((s: SavedFilter) => ({ ...s, filters: { maxDefaultPct: 100, maxProbability: 100, ...(s.filters as Partial<Filters>) } as Filters }))
-      : [];
-  } catch {
-    return [];
-  }
+/** The dot a saved filter shows for a pattern: the default one in the filter's own colour, if it has one. */
+export const savedDot = (s: SavedFilter, strength: Strength) => {
+  const own = strength === "default" ? FILTER_COLORS.find((c) => c.key === s.color) : undefined;
+  return own?.dot ?? PATTERNS.find((p) => p.strength === strength)?.dot ?? "bg-zinc-500";
 };
+
+/** Where the quick filters were kept before they moved to the database. */
+const LEGACY_SAVED_KEY = "history.savedFilters";
+
+/** Filters saved before the ≤ sliders existed keep no upper limit. */
+const withDefaults = (s: SavedFilter): SavedFilter => ({
+  ...s,
+  filters: { maxDefaultPct: 100, maxProbability: 100, ...(s.filters as Partial<Filters>) } as Filters,
+});
+
+/** Moves the quick filters this browser still keeps in localStorage into the database, once. */
+const migrateLegacy = async () => {
+  let list: SavedFilter[];
+  try {
+    const parsed = JSON.parse(localStorage.getItem(LEGACY_SAVED_KEY) ?? "[]");
+    list = Array.isArray(parsed) ? parsed.map(withDefaults) : [];
+  } catch {
+    list = [];
+  }
+  for (const s of list) await createSavedFilter(s.filters);
+  localStorage.removeItem(LEGACY_SAVED_KEY);
+};
+
+// One request per page load, shared by the history page and every match card; reset on each change
+let savedPromise: Promise<SavedFilter[]> | null = null;
+
+export const loadSaved = (): Promise<SavedFilter[]> => {
+  if (!savedPromise) {
+    savedPromise = migrateLegacy()
+      .then(() => fetchSavedFilters<Filters>())
+      .then((list) => list.map(withDefaults))
+      .catch((e) => {
+        savedPromise = null;
+        throw e;
+      });
+  }
+  return savedPromise;
+};
+
+/** The saved quick filters, [] until they load (or if they fail to). */
+export function useSavedFilters() {
+  const [saved, setSaved] = useState<SavedFilter[]>([]);
+  useEffect(() => {
+    let alive = true;
+    loadSaved()
+      .then((list) => alive && setSaved(list))
+      .catch(() => alive && setSaved([]));
+    return () => {
+      alive = false;
+    };
+  }, []);
+  return [saved, setSaved] as const;
+}
 
 /** The league's default pattern fit %, the prediction's probability and the odds' chance (100 / odds)
  *  are each between their min and max slider, compared as whole %. */
@@ -91,6 +153,33 @@ export const describe = (f: Filters) =>
     `Odds ${f.minBookmaker}–${f.maxBookmaker}%`,
   ].join(" · ");
 
+/** A saved filter's default-pattern dot: hovering it shows the palette to pick its colour from. */
+function ColorDot({ saved, onPick }: { saved: SavedFilter; onPick: (color: string | null) => void }) {
+  const current = saved.color ?? "emerald";
+  return (
+    <span className="group/dot relative flex">
+      <span className={`h-2 w-2 cursor-pointer rounded-full ${savedDot(saved, "default")}`} />
+      {/* pt-1 bridges the gap, so the pointer can move onto the palette without it closing */}
+      <span className="absolute left-1/2 top-full z-20 hidden -translate-x-1/2 pt-1 group-hover/dot:block">
+        <span className="flex gap-1.5 rounded-full border border-white/10 bg-zinc-900 px-2 py-1.5 shadow-lg shadow-black/40">
+          {FILTER_COLORS.map((c) => (
+            <button
+              key={c.key}
+              onClick={() => onPick(c.key === "emerald" ? null : c.key)}
+              title={c.label}
+              className={[
+                "h-3.5 w-3.5 cursor-pointer rounded-full transition hover:scale-125",
+                c.dot,
+                c.key === current ? "ring-2 ring-white ring-offset-1 ring-offset-zinc-900" : "",
+              ].join(" ")}
+            />
+          ))}
+        </span>
+      </span>
+    </span>
+  );
+}
+
 /** Finished predictions since HISTORY_START, filtered by pattern, the league's default pattern %, the
  *  prediction's probability and the bookmaker's %. */
 export default function History() {
@@ -104,7 +193,8 @@ export default function History() {
   const [maxProbability, setMaxProbability] = useState(100);
   const [minBookmaker, setMinBookmaker] = useState(0);
   const [maxBookmaker, setMaxBookmaker] = useState(100);
-  const [saved, setSaved] = useState<SavedFilter[]>(loadSaved);
+  const [saved, setSaved] = useSavedFilters();
+  const [savedError, setSavedError] = useState<string | null>(null);
 
   const current: Filters = {
     patterns,
@@ -116,14 +206,42 @@ export default function History() {
     maxBookmaker,
   };
 
-  useEffect(() => localStorage.setItem(SAVED_KEY, JSON.stringify(saved)), [saved]);
-
-  const saveCurrent = () => {
+  const saveCurrent = async () => {
     if (saved.some((s) => sameFilters(s.filters, current))) return;
-    setSaved((list) => [...list, { id: Date.now(), filters: current }]);
+    try {
+      const created = withDefaults(await createSavedFilter(current));
+      savedPromise = null;
+      setSaved((list) => (list.some((s) => s.id === created.id) ? list : [...list, created]));
+      setSavedError(null);
+    } catch (e) {
+      setSavedError(`Could not save the filter: ${(e as Error).message}`);
+    }
+  };
+
+  const colorSaved = async (id: number, color: string | null) => {
+    try {
+      const updated = await setSavedFilterColor<Filters>(id, color);
+      savedPromise = null;
+      setSaved((all) => all.map((x) => (x.id === id ? { ...x, color: updated.color ?? null } : x)));
+      setSavedError(null);
+    } catch (e) {
+      setSavedError(`Could not change the colour: ${(e as Error).message}`);
+    }
+  };
+
+  const removeSaved = async (id: number) => {
+    try {
+      await deleteSavedFilter(id);
+      savedPromise = null;
+      setSaved((all) => all.filter((x) => x.id !== id));
+      setSavedError(null);
+    } catch (e) {
+      setSavedError(`Could not delete the filter: ${(e as Error).message}`);
+    }
   };
 
   const [minCount, setMinCount] = useState(10);
+  const [goal, setGoal] = useState<Goal>("profit");
   const [bestState, setBestState] = useState<"idle" | "searching" | "none">("idle");
 
   const findBestFilter = () => {
@@ -140,7 +258,7 @@ export default function History() {
       setBestState("idle");
       worker.terminate();
     };
-    worker.postMessage({ items, patterns, minCount: Math.max(1, minCount) });
+    worker.postMessage({ items, patterns, minCount: Math.max(1, minCount), goal });
   };
 
   const apply = (f: Filters) => {
@@ -153,11 +271,19 @@ export default function History() {
     setMaxBookmaker(f.maxBookmaker);
   };
 
+  // Reloaded every minute, so a match that just finished counts in the tables and filters
   useEffect(() => {
-    fetchHistory(HISTORY_START, new Date())
-      .then((list) => setItems(list))
-      .catch((e) => setError(e instanceof Error ? e.message : String(e)))
-      .finally(() => setLoading(false));
+    const load = () =>
+      fetchHistory(HISTORY_START, new Date())
+        .then((list) => {
+          setItems(list);
+          setError(null);
+        })
+        .catch((e) => setError(e instanceof Error ? e.message : String(e)))
+        .finally(() => setLoading(false));
+    load();
+    const timer = setInterval(load, HISTORY_POLL_MS);
+    return () => clearInterval(timer);
   }, []);
 
   const shown = useMemo(
@@ -251,11 +377,23 @@ export default function History() {
             <button
               onClick={findBestFilter}
               disabled={loading || bestState === "searching"}
-              title="Set the sliders to the highest-profit filter for the checked patterns, keeping at least the given number of predictions"
+              title={`Set the sliders to the filter with the highest ${goal} for the checked patterns, keeping at least the given number of predictions`}
               className="cursor-pointer bg-emerald-600 px-3 py-1 text-sm font-semibold text-white transition hover:bg-emerald-500 disabled:cursor-wait disabled:opacity-60"
             >
               {bestState === "searching" ? "Searching…" : "Find best"}
             </button>
+            <select
+              value={goal}
+              onChange={(e) => {
+                setGoal(e.target.value as Goal);
+                setBestState("idle");
+              }}
+              title="What the best filter maximises: flat-stake profit, or the share of won predictions"
+              className="cursor-pointer border-l border-white/10 bg-transparent px-1 py-1 text-xs text-zinc-300 focus:outline-none"
+            >
+              <option value="profit" className="bg-zinc-800">profit</option>
+              <option value="hit rate" className="bg-zinc-800">hit rate</option>
+            </select>
             <label className="flex items-center gap-1 px-2 text-xs text-zinc-400" title="Minimum number of predictions the filter must keep">
               min
               <input
@@ -271,10 +409,14 @@ export default function History() {
               />
             </label>
           </span>
+          {savedError && <span className="text-xs text-rose-300">{savedError}</span>}
           {bestState === "none" && (
             <span className="text-xs text-rose-300">No filter keeps {minCount} predictions of the checked patterns</span>
           )}
-          {saved.map((s) => {
+          {/* Only quick filters whose patterns are all checked: an unchecked pattern hides its filters */}
+          {saved
+            .filter((s) => PATTERNS.every((p) => !s.filters.patterns[p.strength] || patterns[p.strength]))
+            .map((s) => {
             const list = matching(items, s.filters);
             const p = profitOf(list);
             const active = sameFilters(s.filters, current);
@@ -295,7 +437,7 @@ export default function History() {
                   {loading ? "…" : signed(p)}
                 </button>
                 <button
-                  onClick={() => setSaved((all) => all.filter((x) => x.id !== s.id))}
+                  onClick={() => removeSaved(s.id)}
                   title="Delete this quick filter"
                   className="cursor-pointer py-1 pl-1 pr-2.5 text-zinc-500 hover:text-white"
                 >
@@ -303,9 +445,13 @@ export default function History() {
                 </button>
               </span>
               <span className="flex h-2 gap-1" title={PATTERNS.filter((p) => s.filters.patterns[p.strength]).map((p) => p.label).join(" + ")}>
-                {PATTERNS.filter((p) => s.filters.patterns[p.strength]).map((p) => (
-                  <span key={p.strength} className={`h-2 w-2 rounded-full ${p.dot}`} />
-                ))}
+                {PATTERNS.filter((p) => s.filters.patterns[p.strength]).map((p) =>
+                  p.strength === "default" ? (
+                    <ColorDot key={p.strength} saved={s} onPick={(c) => colorSaved(s.id, c)} />
+                  ) : (
+                    <span key={p.strength} className={`h-2 w-2 rounded-full ${p.dot}`} />
+                  ),
+                )}
               </span>
               </span>
             );
@@ -344,6 +490,8 @@ export default function History() {
           tone={profit > 0 ? "text-emerald-300" : profit < 0 ? "text-rose-300" : undefined}
         />
       </div>
+
+      <OddsBands items={items} loading={loading} />
 
       <TodayMatches filters={current} />
 
@@ -421,7 +569,7 @@ function Stat({ label, value, tone }: { label: string; value: string; tone?: str
   );
 }
 
-function Slider({
+export function Slider({
   label,
   title,
   value,

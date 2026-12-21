@@ -77,6 +77,8 @@ export interface FullPrediction {
   options?: PickOptions;
   /** Where the odds come from: Soccerway's 1xBet (the data files' source), API-Football, or entered by hand. */
   odds_source?: "soccerway" | "api" | "manual";
+  /** The pick odds were corrected by hand (read from Soccerway's app): 1/odds stands for the bookmaker's chance. */
+  corrected?: boolean;
   odds_check: OddsCheck;
   /** Probability below the minimum (45%) or low_bookmaker: shown greyed out, not counted in the day summary. */
   low_probability?: boolean;
@@ -119,6 +121,15 @@ export interface FullPrediction {
   /** null for odds entered by hand: without the favourite's own odds it cannot be judged. */
   safe?: boolean | null;
   result?: "won" | "lost" | null;
+  /** The opposite pick (W1 <-> X2, W2 <-> 1X): wins exactly when this one loses. odds is null without
+   *  the bookmaker's 1X2 market (odds entered by hand). */
+  reverse?: ReversePick;
+}
+
+export interface ReversePick {
+  code: string;
+  label: string;
+  odds: number | null;
 }
 
 /** A finished last match with a settled prediction, for the history page. */
@@ -141,6 +152,9 @@ export interface HistoryItem {
   default_pattern_pct: number | null;
   odds_source: "soccerway" | "api" | "manual";
   result: "won" | "lost";
+  /** The opposite pick (W1 <-> X2, W2 <-> 1X): wins exactly when this one loses. odds is null without
+   *  the bookmaker's 1X2 market (odds entered by hand). */
+  reverse: ReversePick;
 }
 
 export interface SyncState {
@@ -181,4 +195,24 @@ export interface LeagueTotal {
   all: RoundTotals;
   /** Only rounds with the full match count */
   complete: RoundTotals;
+}
+
+/** Claude's verdict on a prediction (POST /api/analysis/{fixture_id}). */
+export interface Analysis {
+  fixture_id: number;
+  created_at: number;
+  /** Made after kick-off from pre-match data only */
+  backtest?: boolean;
+  model: string;
+  verdict: {
+    verdict: "bet" | "bet_opposite" | "skip";
+    stake: 0 | 10 | 15 | 20;
+    confidence: "none" | "low" | "medium" | "strong";
+    bet_code: string;
+    bet_odds: number | null;
+    win_chance: number;
+    headline: string;
+    reasons: string[];
+    risks: string[];
+  };
 }

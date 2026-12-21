@@ -1,4 +1,4 @@
-import { endOfDay, format, startOfDay } from "date-fns";
+import { addDays, endOfDay, format, isToday, startOfDay } from "date-fns";
 import { useEffect, useState } from "react";
 import { fetchLastMatches } from "../api";
 import type { FullPrediction, LastMatch } from "../types";
@@ -15,7 +15,7 @@ const isPriced = (m: LastMatch): m is Priced => {
   return !!p && !p.pending_rebuild && p.has_odds && p.odds != null && p.probability != null && !!p.code;
 };
 
-/** Today's last matches not finished yet (upcoming or live) whose prediction passes the filters.
+/** Today's and tomorrow's last matches not finished yet (upcoming or live) whose prediction passes the filters.
  *  Finished ones are already in the history below. */
 export default function TodayMatches({ filters }: { filters: Filters }) {
   const [matches, setMatches] = useState<Priced[] | null>(null);
@@ -25,7 +25,7 @@ export default function TodayMatches({ filters }: { filters: Filters }) {
     let cancelled = false;
     const load = () => {
       const now = new Date();
-      fetchLastMatches(startOfDay(now), endOfDay(now))
+      fetchLastMatches(startOfDay(now), endOfDay(addDays(now, 1)))
         .then((list) => {
           if (cancelled) return;
           setMatches(list.filter((m) => m.phase !== "finished" && isPriced(m)) as Priced[]);
@@ -60,7 +60,7 @@ export default function TodayMatches({ filters }: { filters: Filters }) {
   return (
     <div className="mb-4 rounded-2xl border border-sky-500/20 bg-sky-500/5 p-3">
       <div className="mb-2 flex items-baseline gap-2 text-[11px] font-semibold uppercase tracking-wider text-sky-300">
-        Today · not finished, inside the filters
+        Today &amp; tomorrow · not finished, inside the filters
         <span className="font-normal normal-case tracking-normal text-zinc-500">
           {shown.length} of {matches?.length ?? 0} · not counted in the stats
         </span>
@@ -88,7 +88,7 @@ export default function TodayMatches({ filters }: { filters: Filters }) {
                 const live = m.phase === "live";
                 return (
                   <tr key={m.fixture_id} className="border-t border-white/5">
-                    <td className="whitespace-nowrap px-3 py-1.5 text-zinc-400">{format(m.kickoff * 1000, "HH:mm")}</td>
+                    <td className="whitespace-nowrap px-3 py-1.5 text-zinc-400">{isToday(m.kickoff * 1000) ? "Today" : "Tomorrow"} · {format(m.kickoff * 1000, "HH:mm")}</td>
                     <td className="px-3 py-1.5 text-zinc-400">
                       <span className="flex items-center gap-1.5">
                         {m.league.flag && <img src={m.league.flag} alt="" className="h-3 w-4 rounded-sm object-cover" />}
@@ -131,7 +131,7 @@ export default function TodayMatches({ filters }: { filters: Filters }) {
           </table>
         </div>
       ) : (
-        !error && <div className="text-xs text-zinc-500">No match of today still to play fits these filters.</div>
+        !error && <div className="text-xs text-zinc-500">No match of today or tomorrow still to play fits these filters.</div>
       )}
     </div>
   );

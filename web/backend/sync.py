@@ -20,7 +20,10 @@ from round_stats import list_league_ids
 from soccerway import find_event, league_events
 
 # Fixtures kicking off before this are not stored
-KEEP_FROM = int(datetime(2026, 10, 1, tzinfo=timezone.utc).timestamp())
+KEEP_FROM = int(datetime(2026, 9, 1, tzinfo=timezone.utc).timestamp())
+# Matches before this (added later by backfill.py) get a prediction only from Soccerway's 1xBet odds:
+# API-Football has long dropped their odds, and the favourite must be the data files' one
+SOCCERWAY_ONLY_BEFORE = int(datetime(2026, 10, 1, tzinfo=timezone.utc).timestamp())
 # A league sync downloads only fixtures from this many days ago (to settle recent results)
 # to this many days ahead; fixtures stored outside the window are kept as they are
 SYNC_DAYS_BACK = 2
@@ -29,6 +32,10 @@ SYNC_DAYS_AHEAD = 10
 # while Soccerway already lists its new date: these statuses take Soccerway's kick-off, NS ones only
 # once their kick-off has passed
 RESCHEDULABLE_STATUSES = ("PST", "TBD")
+# API statuses that are final: anything else this long after kick-off takes Soccerway's result when
+# Soccerway has the match finished (the API's feed can stay on INT or a live status for hours or weeks)
+FINAL_STATUSES = ("FT", "AET", "PEN", "AWD", "WO", "CANC", "ABD", "PST")
+RESULT_AFTER_KICKOFF_SECONDS = 2 * 60 * 60
 
 
 def sync_window():
@@ -123,13 +130,20 @@ def apply_soccerway_reschedules(conn, league_ids, log=None):
         path = soccerway_league(league_id)
         if not path:
             continue
+        season = league_season(league_id)
         marks = ",".join("?" * len(RESCHEDULABLE_STATUSES))
         rows = conn.execute(
             f"SELECT fixture_id, kickoff, home_name, away_name FROM fixtures "
             f"WHERE league_id = ? AND season = ? AND (status IN ({marks}) OR (status = 'NS' AND kickoff < ?))",
-            [league_id, league_season(league_id), *RESCHEDULABLE_STATUSES, now],
+            [league_id, season, *RESCHEDULABLE_STATUSES, now],
         ).fetchall()
-        if not rows:
+        final_marks = ",".join("?" * len(FINAL_STATUSES))
+        unsettled = conn.execute(
+            f"SELECT fixture_id, kickoff, home_name, away_name FROM fixtures "
+            f"WHERE league_id = ? AND season = ? AND status NOT IN ({final_marks}) AND kickoff < ?",
+            [league_id, season, *FINAL_STATUSES, now - RESULT_AFTER_KICKOFF_SECONDS],
+        ).fetchall()
+        if not rows and not unsettled:
             continue
         try:
             events = league_events(path)
@@ -147,7 +161,26 @@ def apply_soccerway_reschedules(conn, league_ids, log=None):
                     (event["kickoff"], row["fixture_id"]),
                 )
                 moved += 1
+            for row in unsettled:
+                _apply_soccerway_result(conn, events, row, log)
     return moved
+
+
+def _apply_soccerway_result(conn, events, row, log=None):
+    """Give a fixture the API has not settled Soccerway's final status and score, when Soccerway has
+    the match finished at about the same kick-off."""
+    event, swapped = find_event(events, row["kickoff"], row["home_name"], row["away_name"])
+    if not event or not event.get("status") or event.get("home_goals") is None or event.get("away_goals") is None:
+        return
+    if event["kickoff"] is not None and abs(event["kickoff"] - row["kickoff"]) > RESULT_AFTER_KICKOFF_SECONDS:
+        return  # a rescheduled meeting, not this one
+    home, away = (event["away_goals"], event["home_goals"]) if swapped else (event["home_goals"], event["away_goals"])
+    conn.execute(
+        "UPDATE fixtures SET status = ?, elapsed = 90, home_goals = ?, away_goals = ? WHERE fixture_id = ?",
+        (event["status"], home, away, row["fixture_id"]),
+    )
+    if log:
+        log(f"{row['home_name']} - {row['away_name']}: result {home}-{away} ({event['status']}) from Soccerway")
 
 
 def refresh_date(conn, date):
