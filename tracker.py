@@ -1,7 +1,8 @@
+import html
 import json
 import os
 import time
-from datetime import datetime, timezone
+from datetime import datetime
 
 from football_api import NOT_STARTED_STATUS, get_fixture_odds, get_round_fixtures
 from leagues import league_name
@@ -9,9 +10,11 @@ from predictions import PATTERN_WEIGHT, PENALTY_PER_EXTRA_MATCH, favourite_odds,
 from round_stats import (
     current_round, is_positive, list_league_ids, load_rounds, matches_per_round, positive_rounds_percentage,
 )
-from telegram import send_message
+from telegram import fits_caption, send_message, send_photo
 
 POSTED_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "posted.json")
+# Dry runs save the cards here, to look at before anything is posted
+PREVIEW_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cards", "preview")
 CHECK_INTERVAL_SECONDS = 60
 # A waiting league's fixture and odds are refreshed hourly while kick-off is far or unknown,
 # every 10 minutes on match day, and on every check from shortly before kick-off
@@ -43,6 +46,11 @@ def _load_posted():
 def _save_posted(posted):
     with open(POSTED_FILE, "w", encoding="utf-8") as f:
         json.dump(sorted(posted), f)
+
+
+def mark_posted(fixture_id):
+    """Record a post made outside the tracker, so that it does not post the match again."""
+    _save_posted(_load_posted() | {fixture_id})
 
 
 def _pending_round(league_id):
@@ -129,22 +137,67 @@ def format_breakdown(prediction, odds, bookmaker):
     )
 
 
-def format_post(league_id, round_number, split, fixture, prediction, odds, bookmaker):
-    wins, not_wins = split
-    kickoff = datetime.fromtimestamp(fixture["timestamp"], timezone.utc)
-    if fixture["status"] == NOT_STARTED_STATUS:
-        when = f"🕒 Kick-off {kickoff:%d.%m %H:%M} UTC"
-    else:
-        when = f"🔴 Live, minute {fixture['elapsed']} (odds from before kick-off)"
-    return (
-        f"⚽ {league_name(league_id)} · Round {round_number} (last match)\n"
-        f"{fixture['home']['name']} vs {fixture['away']['name']}\n"
-        f"{when}\n\n"
-        f"Round so far: {wins} fav wins · {not_wins} fav not wins\n\n"
-        f"✅ Pick: {prediction['label']} ({prediction['code']}) @ {prediction['odds']:.2f}\n"
-        f"📊 Confidence: {prediction['confidence']:.1f}%\n\n"
-        f"{format_breakdown(prediction, odds, bookmaker)}"
+def pick_label(code, home, away):
+    return {"W1": f"{home} wins", "W2": f"{away} wins", "1X": f"{home} doesn't lose", "X2": f"{away} doesn't lose"}[code]
+
+
+def diamond_count(amount):
+    """The size of a bet as diamonds: one for amount 1, two for any other, none without an amount."""
+    return 0 if amount is None else 1 if amount == 1 else 2
+
+
+RESULT_LINES = {"won": "✅ <b>WON</b>", "lost": "❌ <b>LOST</b>"}
+
+
+def format_post(league_id, round_number, fixture, prediction, amount=None, result=None, score=None):
+    """What the channel sees, as Telegram HTML: league, round, match, pick and its odds,
+    without the calculation behind it. An amount adds its diamonds;
+    a finished match also gets its result ("won" or "lost") and score (home goals, away goals)."""
+    diamonds = " " + "💎" * diamond_count(amount) if amount is not None else ""
+    league, home, away, label = (
+        html.escape(name, quote=False)
+        for name in (league_name(league_id), fixture["home"]["name"], fixture["away"]["name"], prediction["label"])
     )
+    between = f"{score[0]} - {score[1]}" if score else "-"
+    result_line = f"\n\n{RESULT_LINES[result]}" if result else ""
+    return (
+        f"🏆 <b>{league}</b> · Round {round_number}\n\n"
+        f"⚽ <b>{home}</b> {between} <b>{away}</b>\n\n"
+        f"<blockquote>🔥 <b>{prediction['code']}</b> · {label}{diamonds}\n"
+        f"📈 Coefficient: <b>{prediction['odds']:.2f}</b></blockquote>{result_line}"
+    )
+
+
+def make_card(league_id, round_number, prediction, fixture, amount=None, result=None):
+    """The post's image, or None if it can't be made: a prediction is never held back by its image."""
+    try:
+        from match_card import match_card
+        return match_card(
+            league_name(league_id), round_number, fixture["timestamp"], prediction["code"], fixture["home"], fixture["away"],
+            diamond_count(amount), result,
+        )
+    except Exception as error:
+        _log(f"No image for fixture {fixture['fixture_id']}: {error}")
+        return None
+
+
+def send_post(text, card):
+    """Post the text with the card under it: as one message, or two when the text is too long for a caption.
+
+    Returns the message holding the text."""
+    if card and fits_caption(text):
+        try:
+            return send_photo(card, text)
+        except RuntimeError as error:  # refused by Telegram, so nothing was posted yet
+            _log(f"Image refused, posting text only: {error}")
+            card = None
+    message = send_message(text)
+    if card:
+        try:
+            send_photo(card)
+        except Exception as error:  # the text is out: failing here would post it again
+            _log(f"Text posted without its image: {error}")
+    return message
 
 
 class Tracker:
@@ -180,6 +233,8 @@ class Tracker:
             return
 
         fixture = state["fixture"]
+        if not self.dry_run:
+            self.posted |= _load_posted()  # the dashboard's Telegram button posts too
         if fixture["fixture_id"] in self.posted:
             return
         odds = state["odds"]
@@ -190,18 +245,27 @@ class Tracker:
         prediction = make_prediction(
             split, matches, odds, pattern_percentage, fixture["home"]["name"], fixture["away"]["name"]
         )
-        text = format_post(league_id, number, split, fixture, prediction, odds, state["bookmaker"])
+        text = format_post(league_id, number, fixture, prediction)
+        # Only for the owner's dry run, never posted
+        details = f"{text}\n\n{format_breakdown(prediction, odds, state['bookmaker'])}"
+
+        if self.dry_run:
+            card = make_card(league_id, number, prediction, fixture)
+            if card:
+                os.makedirs(PREVIEW_DIR, exist_ok=True)
+                with open(os.path.join(PREVIEW_DIR, f"{fixture['fixture_id']}.png"), "wb") as f:
+                    f.write(card)
 
         if fixture["status"] == NOT_STARTED_STATUS:
             if not is_safe(odds):
                 # Dangerous: the favourite may switch, so wait for the match to start
                 if self.dry_run:
-                    print(f"(waiting, fav odds {favourite_odds(odds)}: posts at minute {POST_FROM_MINUTE})\n{text}\n")
+                    print(f"(waiting, fav odds {favourite_odds(odds)}: posts at minute {POST_FROM_MINUTE})\n{details}\n")
                 return
             if fixture["timestamp"] - time.time() > SAFE_POST_SECONDS:
                 # Odds can still move a lot, so judge the favourite only shortly before kick-off
                 if self.dry_run:
-                    print(f"(waiting, fav odds {favourite_odds(odds)}: safe posts start 3h before kick-off)\n{text}\n")
+                    print(f"(waiting, fav odds {favourite_odds(odds)}: safe posts start 3h before kick-off)\n{details}\n")
                 return
         elif fixture["status"] == FIRST_HALF_STATUS:
             elapsed = fixture["elapsed"] or 0
@@ -215,9 +279,9 @@ class Tracker:
             return
 
         if self.dry_run:
-            print(f"(would post now)\n{text}\n")
+            print(f"(would post now)\n{details}\n")
             return
-        send_message(text)
+        send_post(text, make_card(league_id, number, prediction, fixture))
         self._mark_posted(fixture["fixture_id"])
         _log(f"Posted fixture {fixture['fixture_id']} (fav odds {favourite_odds(odds)})")
 

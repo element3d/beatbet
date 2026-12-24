@@ -12,8 +12,6 @@ import os
 import time
 from datetime import datetime, timezone
 
-import anthropic
-
 import paths  # noqa: F401  (puts the repo root on sys.path)
 from football_api import _get  # also loads .env (ANTHROPIC_API_KEY may live there)
 
@@ -365,6 +363,9 @@ def ask_claude(context):
         raise AnalyseError(
             503, "No Claude API credentials: run `ant auth login`, or set ANTHROPIC_API_KEY in the repo's .env, then restart the server"
         )
+    # Imported here, not at the top: it takes 10+ seconds and would slow every server start
+    import anthropic
+
     client = anthropic.Anthropic()
     try:
         response = client.beta.messages.create(

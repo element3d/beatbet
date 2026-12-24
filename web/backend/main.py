@@ -19,6 +19,9 @@ from pydantic import BaseModel, Field
 import paths  # noqa: F401  (puts the repo root on sys.path)
 import analyse
 import eltorneo
+import team_names
+import telegram_posts
+import tracker
 from db import SINGLE_LAST_MATCHES, connect
 from leagues import league_name, league_season
 from predictions import favourite_is_home, is_safe, make_prediction
@@ -602,6 +605,55 @@ class PublishMatch(BaseModel):
     prediction: PublishPrediction
 
 
+class TelegramPost(BaseModel):
+    code: Literal["W1", "W2", "1X", "X2"]
+    odds: float = Field(gt=1)
+    amount: int = Field(gt=0)
+
+
+@app.post("/api/telegram/{fixture_id}")
+def post_to_telegram(fixture_id: int, body: TelegramPost):
+    """Post a match's pick to the Telegram channel."""
+    conn = connect()
+    try:
+        row = conn.execute("SELECT * FROM fixtures WHERE fixture_id = ?", (fixture_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, "Unknown match")
+        if row["status"] in FINISHED_STATUSES:
+            raise HTTPException(409, "The match is over: its pick can't be posted any more")
+        if fixture_id in telegram_posts.posted_fixtures(conn):
+            raise HTTPException(409, "The match is already posted: delete that post first")
+        fixture, prediction = telegram_posts.post_parts(row, body.code, body.odds)
+        text = tracker.format_post(row["league_id"], row["round"], fixture, prediction, body.amount)
+        card = tracker.make_card(row["league_id"], row["round"], prediction, fixture, body.amount)
+        try:
+            message = tracker.send_post(text, card)
+        except (OSError, RuntimeError) as error:
+            raise HTTPException(502, f"Not posted: {error}")
+        with conn:
+            conn.execute(
+                "INSERT INTO telegram_posts (message_id, fixture_id, code, odds, amount, posted_at, image) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (message["message_id"], fixture_id, body.code, body.odds, body.amount, int(time.time()), "photo" in message),
+            )
+        tracker.mark_posted(fixture_id)
+    finally:
+        conn.close()
+    return {"message_id": message["message_id"], "image": "photo" in message}
+
+
+@app.delete("/api/telegram/{fixture_id}")
+def delete_from_telegram(fixture_id: int):
+    """Delete a match's post from the Telegram channel."""
+    conn = connect()
+    try:
+        return {"deleted": telegram_posts.delete_posts(conn, fixture_id)}
+    except (OSError, RuntimeError) as error:
+        raise HTTPException(502, f"Not deleted: {error}")
+    finally:
+        conn.close()
+
+
 class PublishSettings(BaseModel):
     base_url: str = Field(pattern=r"^https?://[^\s/]+(/[^\s]*)?$")
 
@@ -631,8 +683,8 @@ def save_publish_settings(body: PublishSettings):
 def publish_match(body: PublishMatch):
     """Send a match to the el Torneo server, with the teams' short names added."""
     payload = body.model_dump()
-    payload["team1ShortName"] = eltorneo.short_name(body.team1Name)
-    payload["team2ShortName"] = eltorneo.short_name(body.team2Name)
+    payload["team1ShortName"] = team_names.short_name(body.team1Name)
+    payload["team2ShortName"] = team_names.short_name(body.team2Name)
     conn = connect()
     try:
         base = eltorneo.base_url(conn)
@@ -711,6 +763,11 @@ def last_matches(
     """Single last matches of rounds kicking off in [start, end], of one league when league_id is given."""
     if end < start:
         raise HTTPException(400, "end must not be before start")
+    conn = connect()
+    try:
+        posted = telegram_posts.posted_fixtures(conn)
+    finally:
+        conn.close()
     result = []
     for row, status, prediction in _match_items(start, end, league_id):
         prediction = _shown_prediction(prediction)
@@ -733,6 +790,7 @@ def last_matches(
             "away": {"id": row["away_id"], "name": row["away_name"], "logo": row["away_logo"], "goals": row["away_goals"]},
             "round_status": status,
             "prediction": prediction,
+            "telegram_posted": row["fixture_id"] in posted,
         })
     return result
 
@@ -1022,12 +1080,21 @@ def meta():
     }
 
 
+def _sync_and_update_posts():
+    full_sync(sync_state)
+    conn = connect()
+    try:
+        telegram_posts.update_results(conn)
+    finally:
+        conn.close()
+
+
 @app.post("/api/sync")
 def start_sync():
     """Start syncing the window in the background (one API request per tracked league)."""
     if sync_state.snapshot()["running"]:
         raise HTTPException(409, "A sync is already running")
-    threading.Thread(target=full_sync, args=(sync_state,), daemon=True).start()
+    threading.Thread(target=_sync_and_update_posts, daemon=True).start()
     return sync_state.snapshot()
 
 
@@ -1038,7 +1105,8 @@ def sync_status():
 
 @app.post("/api/refresh")
 def refresh(start: int = Query(...), end: int = Query(...)):
-    """Refresh scores and statuses of the UTC dates covering [start, end] (one API request per date)."""
+    """Refresh scores and statuses of the UTC dates covering [start, end] (one API request per date),
+    then add the results to the Telegram posts of the matches finished since."""
     first = datetime.fromtimestamp(start, timezone.utc).date()
     last = datetime.fromtimestamp(end, timezone.utc).date()
     days = (last - first).days + 1
@@ -1047,11 +1115,12 @@ def refresh(start: int = Query(...), end: int = Query(...)):
     conn = connect()
     try:
         updated = sum(refresh_date(conn, (first + timedelta(days=i)).isoformat()) for i in range(days))
+        posts = telegram_posts.update_results(conn)
     except RuntimeError as error:
         raise HTTPException(502, str(error))
     finally:
         conn.close()
-    return {"updated": updated}
+    return {"updated": updated, "telegram_posts": posts}
 
 
 # Serve the built frontend when it exists (npm run build); in development Vite serves it instead

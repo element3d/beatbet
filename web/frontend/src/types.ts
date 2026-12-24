@@ -44,6 +44,8 @@ export interface LastMatch {
   away: Team;
   round_status: RoundStatus | null;
   prediction: Prediction | null;
+  /** The match has a post in the Telegram channel. */
+  telegram_posted: boolean;
 }
 
 /** The pick if that team is the favourite, for entering odds by hand. */

@@ -115,6 +115,20 @@ export const publishMatch = (m: LastMatch, amount: number, reverse = false) => {
   });
 };
 
+/** Posts the match's pick to the Telegram channel. */
+export const postToTelegram = (m: LastMatch, amount: number) => {
+  const p = m.prediction;
+  if (!p || p.pending_rebuild || !p.code || p.odds == null) throw new Error("No full prediction to post");
+  return request<{ message_id: number; image: boolean }>(`/api/telegram/${m.fixture_id}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ code: p.code, odds: p.odds, amount }),
+  });
+};
+
+export const deleteFromTelegram = (fixtureId: number) =>
+  request<{ deleted: number }>(`/api/telegram/${fixtureId}`, { method: "DELETE" });
+
 export const fetchLeagues =() => request<League[]>("/api/leagues");
 
 export const fetchLeagueTotals = () => request<LeagueTotal[]>("/api/league-totals");

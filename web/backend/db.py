@@ -91,6 +91,19 @@ CREATE TABLE IF NOT EXISTS analyses (
     created_at INTEGER NOT NULL
 );
 
+-- Predictions posted to the Telegram channel from the dashboard; message_id is needed to edit a post later
+CREATE TABLE IF NOT EXISTS telegram_posts (
+    message_id INTEGER PRIMARY KEY,
+    fixture_id INTEGER NOT NULL,
+    code       TEXT NOT NULL,
+    odds       REAL NOT NULL,
+    amount     INTEGER NOT NULL,
+    posted_at  INTEGER NOT NULL,
+    image      INTEGER NOT NULL DEFAULT 1, -- 0: posted as text only
+    settled    TEXT, -- the result and score the post shows, e.g. "won 2-1"; null before
+    deleted    INTEGER NOT NULL DEFAULT 0 -- 1: deleted from the channel; without a result it is left out of the statistics
+);
+
 CREATE INDEX IF NOT EXISTS fixtures_round ON fixtures (league_id, season, round, kickoff);
 CREATE INDEX IF NOT EXISTS fixtures_kickoff ON fixtures (kickoff);
 """
@@ -115,6 +128,10 @@ def connect():
     # A saved filter's dot colour (default-pattern filters only), null for the default one
     if "color" not in {r[1] for r in conn.execute("PRAGMA table_info(saved_filters)")}:
         conn.execute("ALTER TABLE saved_filters ADD COLUMN color TEXT")
+    columns = {r[1] for r in conn.execute("PRAGMA table_info(telegram_posts)")}
+    for column, definition in (("image", "INTEGER NOT NULL DEFAULT 1"), ("settled", "TEXT"), ("deleted", "INTEGER NOT NULL DEFAULT 0")):
+        if column not in columns:
+            conn.execute(f"ALTER TABLE telegram_posts ADD COLUMN {column} {definition}")
     return conn
 
 

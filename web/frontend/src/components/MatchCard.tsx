@@ -1,6 +1,6 @@
 import { format } from "date-fns";
 import { useEffect, useState } from "react";
-import { publishMatch, saveManualOdds } from "../api";
+import { deleteFromTelegram, postToTelegram, publishMatch, saveManualOdds } from "../api";
 import type { LastMatch, Pattern, PickOptions, Prediction, RoundStatus, Team } from "../types";
 import AnalysePanel from "./AnalysePanel";
 import SavedFilters from "./SavedFilters";
@@ -612,6 +612,49 @@ function PublishButton({ match, amount, reverse = false, label }: { match: LastM
   );
 }
 
+/** Posts the pick to the Telegram channel (one gem for amount 1, two for any other), or deletes the
+ *  match's post when there is one. */
+function TelegramButton({ match, amount, onChanged }: { match: LastMatch; amount: number; onChanged: () => void }) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string>("");
+  const posted = match.telegram_posted;
+  const run = async () => {
+    if (posted && !window.confirm(`Delete the post of ${match.home.name} - ${match.away.name} from the Telegram channel?`)) return;
+    setBusy(true);
+    setError("");
+    try {
+      if (posted) await deleteFromTelegram(match.fixture_id);
+      else await postToTelegram(match, amount);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
+    // Reloads the match, which switches the button between posting and deleting
+    await onChanged();
+    setBusy(false);
+  };
+  const disabled = busy || (!posted && amount <= 0);
+  return (
+    <button
+      onClick={run}
+      disabled={disabled}
+      title={
+        error ||
+        (posted
+          ? "Posted to the Telegram channel: click to delete the post"
+          : amount <= 0
+            ? "Enter the amount first"
+            : `Post this pick to the Telegram channel with ${amount === 1 ? "💎" : "💎💎"}`)
+      }
+      className={[
+        "cursor-pointer rounded-lg px-4 py-1.5 text-sm font-semibold text-white shadow-lg transition active:scale-95 disabled:cursor-not-allowed disabled:opacity-60",
+        error || posted ? "bg-rose-600 shadow-rose-500/30 hover:bg-rose-500" : "bg-sky-600 shadow-sky-500/30 hover:bg-sky-500",
+      ].join(" ")}
+    >
+      {busy ? (posted ? "Deleting…" : "Posting…") : error ? "Failed ✗" : posted ? "Delete TG" : "Telegram"}
+    </button>
+  );
+}
+
 export default function MatchCard({ match, onChanged }: { match: LastMatch; onChanged: () => void }) {
   const showScore = match.phase === "live" || match.phase === "finished";
   const isDecider = match.round_status?.state === "open";
@@ -644,9 +687,9 @@ export default function MatchCard({ match, onChanged }: { match: LastMatch; onCh
                 : "border-white/10 hover:border-white/20",
       ].join(" ")}
     >
-      {canPublish && (
+      {(canPublish || match.telegram_posted) && (
         <div className="absolute right-3 top-3 z-10 flex items-center gap-2">
-        <input
+        {canPublish && <input
           type="number"
           min={1}
           step={1}
@@ -655,8 +698,11 @@ export default function MatchCard({ match, onChanged }: { match: LastMatch; onCh
           value={amount}
           onChange={(e) => setAmount(e.target.value)}
                     className="w-24 rounded-lg border border-white/10 bg-zinc-800 px-2 py-1.5 text-sm font-mono tabular text-white placeholder:text-zinc-500 focus:border-indigo-400 focus:outline-none [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
-        />
-        <PublishButton match={match} amount={amountValue} />
+        />}
+        {canPublish && <PublishButton match={match} amount={amountValue} />}
+        {(match.telegram_posted || (canPublish && match.phase !== "finished")) && (
+          <TelegramButton match={match} amount={amountValue} onChanged={onChanged} />
+        )}
         {canPublishReverse && (
           <PublishButton match={match} amount={amountValue} reverse label={`Reverse ${reversePick!.code}`} />
         )}

@@ -2,6 +2,8 @@
 __pycache__/
 private.key
 posted.json
+cards/logos/
+cards/preview/
 
 # Web dashboard
 web/beatbet.db*
